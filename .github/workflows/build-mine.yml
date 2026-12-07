@@ -1,0 +1,100 @@
+# Build a branch on a runner instead of on a laptop.
+#
+# Not part of the project's CI: nothing upstream calls this, and it is meant to
+# stay on the fork's `main` rather than travel in a pull request. The feature
+# branches are cut from `upstream/main`, so this file is never part of one.
+#
+# Checking out `inputs.ref` rather than relying on `gh workflow run --ref`: the
+# workflow definition is resolved from the dispatched ref, so a file that lives
+# only on `main` is fragile that way. An input is not.
+name: Build mine
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The target dir is restored from cache between runs, so incremental state is
+  # always cold and only inflates the entry.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: protoc
+      # The same set upstream's `Check` job installs; gpui links against all of
+      # it on Linux.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype6-dev
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          # `Cargo.toml` carries the profiles, which change every dependency's
+          # fingerprint, and rust-cache's automatic key does not hash the root
+          # manifest. Same reason upstream's jobs name it.
+          key: mine-check-${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: "true"
+      - run: cargo fmt --all -- --check
+      # Strict here, and only here: the two dead-code warnings in Windows-gated
+      # code would fail `-D warnings` on the Windows job for reasons that have
+      # nothing to do with the branch being built.
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run the GUI's unit tests
+        run: cargo test -p velo-gui --all-features --bins
+
+  release:
+    name: Release (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: "1.100.0"
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: protoc
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          key: mine-release-${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: "true"
+      # The three binaries are one product: `velo` starts `velod` beside itself
+      # when none is running, and `velo-cli` is the scriptable front end onto
+      # that same daemon.
+      - name: Build
+        run: cargo build --release --bin velo --bin velod --bin velo-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: velo-windows-release
+          if-no-files-found: error
+          path: |
+            target/release/velo.exe
+            target/release/velod.exe
+            target/release/velo-cli.exe
