@@ -294,7 +294,7 @@ use std::path::PathBuf;
 /// 46 adds addressed message pin operations and tray navigation.
 /// 47 adds CancelUpload and per-attempt UploadChanged session events.
 /// 48 adds `DaemonMessage::Quit`, which tells a front end to go with the
-/// daemon instead of restarting it, and the author `MarkStatusWatched` names.
+/// daemon instead of restarting it.
 pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
