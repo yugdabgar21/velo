@@ -298,7 +298,7 @@ use std::path::PathBuf;
 /// 50 requires streaming consumption of oversized native document stages.
 /// Older daemons would read the entire stage into memory.
 /// 51 adds `DaemonMessage::Quit`, which tells a front end to go with the
-/// daemon instead of restarting it, and the author `MarkStatusWatched` names.
+/// daemon instead of restarting it.
 pub const PROTOCOL_VERSION: u32 = 51;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
