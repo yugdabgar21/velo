@@ -432,6 +432,157 @@ pub(super) mod tests {
         .unwrap();
     }
 
+    /// Escape dismisses one layer per press. The first leaves the composer;
+    /// the second leaves the conversation, which must clear the selection and
+    /// leave the window running rather than close the application.
+    #[test]
+    fn escape_closes_the_conversation_after_leaving_the_composer() {
+        let (mut cx, window, app) = setup();
+        window
+            .update(&mut cx, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    app.app_state = AppState::Connected;
+                    app.destination = Destination::Chats;
+                    app.select_chat(
+                        "peer@example.invalid".into(),
+                        ChatOpen::ToCompose,
+                        window,
+                        cx,
+                    );
+                    app.close_overlay(window, cx);
+                    assert_eq!(
+                        app.selected_chat_jid().as_deref(),
+                        Some("peer@example.invalid"),
+                        "the first Escape only leaves the composer"
+                    );
+                    app.close_overlay(window, cx);
+                    assert_eq!(app.selected_chat_jid(), None);
+                    assert!(app.mobile_panel.is_chat_list());
+                });
+            })
+            .unwrap();
+    }
+
+    /// The details pane is drawn inside the conversation, so Escape closes it
+    /// before it reaches the conversation itself. A press on it that appeared
+    /// to do nothing is what made it look like the pane needed two.
+    #[test]
+    fn escape_closes_the_details_pane_before_the_conversation() {
+        let (mut cx, window, app) = setup();
+        window
+            .update(&mut cx, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    app.app_state = AppState::Connected;
+                    app.destination = Destination::Chats;
+                    app.select_chat(
+                        "peer@example.invalid".into(),
+                        ChatOpen::ToCompose,
+                        window,
+                        cx,
+                    );
+                    app.contact_info_open = true;
+                    // The pane is above the composer, and opening it leaves
+                    // the keyboard where it was, so the very first press is
+                    // the one that closes it.
+                    app.close_overlay(window, cx);
+                    assert!(!app.contact_info_open, "the first Escape closes the pane");
+                    assert_eq!(
+                        app.selected_chat_jid().as_deref(),
+                        Some("peer@example.invalid"),
+                        "closing the pane must leave the conversation open"
+                    );
+                    // The keyboard is still in the composer underneath: the
+                    // next press leaves it, and the one after leaves the chat.
+                    app.close_overlay(window, cx);
+                    assert_eq!(
+                        app.selected_chat_jid().as_deref(),
+                        Some("peer@example.invalid"),
+                        "the composer is the layer under the pane"
+                    );
+                    app.close_overlay(window, cx);
+                    assert_eq!(app.selected_chat_jid(), None);
+                });
+            })
+            .unwrap();
+    }
+
+    /// The composer is one field shared by every conversation, so the text in
+    /// it is the closing chat's draft. Escape must put it back in the map
+    /// rather than hand it to the next chat or drop it.
+    #[test]
+    fn closing_a_conversation_keeps_its_draft() {
+        let (mut cx, window, app) = setup();
+        window
+            .update(&mut cx, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    app.app_state = AppState::Connected;
+                    app.destination = Destination::Chats;
+                    app.select_chat(
+                        "peer@example.invalid".into(),
+                        ChatOpen::ToCompose,
+                        window,
+                        cx,
+                    );
+                    let input = app.input_area.clone().expect("the composer exists");
+                    input.update(cx, |view, cx| {
+                        view.swap_text("half written", window, cx);
+                    });
+                    app.close_overlay(window, cx);
+                    app.close_overlay(window, cx);
+                    assert_eq!(app.selected_chat_jid(), None);
+                    assert_eq!(
+                        app.drafts.get("peer@example.invalid").map(String::as_str),
+                        Some("half written")
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn closing_after_erasing_a_draft_clears_cached_text_and_playback() {
+        let (mut cx, window, app) = setup();
+        window
+            .update(&mut cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let jid = "peer@example.invalid";
+                    app.destination = Destination::Chats;
+                    app.select_chat(jid.into(), ChatOpen::ToCompose, window, cx);
+                    app.drafts.insert(jid.into(), "old draft".into());
+                    app.active_media = ActiveMedia::Audio {
+                        message_id: "voice-note".into(),
+                    };
+                    assert!(app.close_chat(window, cx));
+                    assert!(!app.drafts.contains_key(jid));
+                    assert!(matches!(app.active_media, ActiveMedia::None));
+                    assert!(app.selected_destination_jid().is_none());
+                });
+            })
+            .unwrap();
+    }
+
+    /// With no conversation open there is nothing below the composer to
+    /// dismiss, and Escape must not manufacture one to close.
+    #[test]
+    fn escape_on_the_chat_list_closes_nothing() {
+        let (mut cx, window, app) = setup();
+        window
+            .update(&mut cx, |_, window, cx| {
+                window.activate_window();
+                app.update(cx, |app, cx| {
+                    app.app_state = AppState::Connected;
+                    app.destination = Destination::Chats;
+                    assert!(app.selected_chat_jid().is_none());
+                    app.close_overlay(window, cx);
+                    assert!(app.selected_chat_jid().is_none());
+                });
+            })
+            .unwrap();
+    }
+
     fn one_pixel_png() -> Vec<u8> {
         vec![
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
@@ -1335,10 +1486,8 @@ pub(super) mod tests {
     #[gpui::test]
     fn paperclip_selection_waits_for_caption_and_confirmation(cx: &mut gpui::TestAppContext) {
         let (mut cx, app) = connected_app_fixture(cx);
-        // Outside a window update, the same way the async chooser completion
-        // arrives in production: the modal can borrow its retained window
-        // to construct the caption editor.
-        cx.cx.update(|cx| {
+        // The window is already borrowed, as it would be inside a click handler.
+        cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 let (jid, reply, epoch) = app.prepare_incoming_files(cx).expect("chat visible");
                 app.finish_attaching(
@@ -1500,6 +1649,50 @@ pub(super) mod tests {
                 app.incoming_file_reading = false;
                 assert!(!app.finish_incoming_file_read(epoch));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn attachment_batch_removes_one_and_consumes_caption_once(cx: &mut gpui::TestAppContext) {
+        let (mut cx, app) = connected_app_fixture(cx);
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                let (jid, reply, epoch) = app.prepare_incoming_files(cx).unwrap();
+                let files = ["a.txt", "b.txt", "c.txt"]
+                    .into_iter()
+                    .map(|name| {
+                        crate::platform::picker::Picked::automatic(
+                            name.to_owned(),
+                            "text/plain".into(),
+                            vec![1],
+                        )
+                    })
+                    .collect();
+                app.finish_attaching(
+                    jid,
+                    reply,
+                    epoch,
+                    Ok(crate::platform::picker::Chosen {
+                        files,
+                        refused: vec![],
+                    }),
+                    cx,
+                );
+                app.remove_preview_file(0, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("caption");
+        app.update(&mut cx, |app, cx| {
+            app.confirm_paste_preview(cx);
+            app.confirm_paste_preview(cx);
+            assert!(app.paste_preview.is_none());
+            assert_eq!(app.attachment_attempts.len(), 2);
+            assert_eq!(app.attachment_attempts[0].0.file_name, "b.txt");
+            assert_eq!(app.attachment_attempts[0].1.as_deref(), Some("caption"));
+            assert!(app.attachment_attempts[1].1.is_none());
+            assert!(!app.incoming_files_busy());
         });
     }
 

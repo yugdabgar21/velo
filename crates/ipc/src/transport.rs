@@ -291,7 +291,9 @@ use std::path::PathBuf;
 /// 43 adds message info (who a sent message was delivered to and read by)
 /// and finding a person's stored chat under any of their addresses, and a
 /// clicked notification opening its chat.
-pub const PROTOCOL_VERSION: u32 = 45;
+/// 46 adds addressed message pin operations and tray navigation.
+/// 47 adds CancelUpload and per-attempt UploadChanged session events.
+pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///
