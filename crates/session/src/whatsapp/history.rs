@@ -272,6 +272,20 @@ impl WhatsAppClient {
     ) {
         crate::exec::spawn_owned(async move {
             let mut stopping = stopping;
+            // DIAGNOSTIC (temporary): same diary file as the store's, so one
+            // file shows the whole attempt. Remove with the fix it serves.
+            let debug = |line: String| {
+                use std::io::Write as _;
+                let stamp = wacore::time::now_millis();
+                let path = std::env::temp_dir().join("velo-mute-debug.log");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{stamp} session {line}");
+                }
+            };
             let mut retried = false;
             loop {
                 if retried {
@@ -291,6 +305,7 @@ impl WhatsAppClient {
                     _ = stopping.changed() => return,
                     ready = ready => {
                         if let Err(error) = ready {
+                            debug(format!("session-ready wait failed: {error}"));
                             warn!(
                                 "muted-status replay waiting for a settled session: {error}"
                             );
@@ -302,6 +317,7 @@ impl WhatsAppClient {
                     warn!("could not open the muted-status snapshot window: {error}");
                     continue;
                 }
+                debug("snapshot window open, replaying RegularHigh".to_string());
                 let replay =
                     client.resync_app_state_collection(whatsapp_rust::WAPatchName::RegularHigh);
                 let report = tokio::select! {
@@ -309,15 +325,20 @@ impl WhatsAppClient {
                     report = replay => report,
                 };
                 match report {
-                    Ok(report) if report.all_synced() => {}
+                    Ok(report) if report.all_synced() => {
+                        debug("resync ok, all synced".to_string());
+                    }
                     Ok(report) => {
+                        let unsynced: Vec<_> = report.unsynced().collect();
+                        debug(format!("resync partial, unsynced={unsynced:?}"));
                         warn!(
                             "muted-status replay did not finish ({} still unsynced); retrying",
-                            report.unsynced().count()
+                            unsynced.len()
                         );
                         continue;
                     }
                     Err(error) => {
+                        debug(format!("resync failed: {error}"));
                         warn!("muted-status replay failed, retrying: {error}");
                         continue;
                     }
@@ -334,6 +355,7 @@ impl WhatsAppClient {
                     warn!("could not close the muted-status snapshot window: {error}");
                     continue;
                 }
+                debug("snapshot window closed".to_string());
                 match chat_store.mark_status_mute_seeded().await {
                     Ok(()) => {
                         info!("muted-status list replayed from the server");

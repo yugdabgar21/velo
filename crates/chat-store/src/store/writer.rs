@@ -32,6 +32,23 @@ use crate::store::revoke::apply_revoke;
 use crate::store::{BarrierOutcome, QueuedWrite, WriterMsg};
 use crate::types::StoreChange;
 
+/// DIAGNOSTIC (temporary, remove with the fix it serves): append one line to
+/// `velo-mute-debug.log` in the temp directory, so a muted-status
+/// investigation can be read back from the machine that ran it. The lines
+/// carry jids; nothing here may ship.
+pub(super) fn mute_debug(line: String) {
+    use std::io::Write as _;
+    let stamp = wacore::time::now_utc().format("%H:%M:%S");
+    let path = std::env::temp_dir().join("velo-mute-debug.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{stamp} {line}");
+    }
+}
+
 /// Max events applied per transaction. Bounds transaction size during
 /// offline-drain bursts; the writer loops immediately for the remainder.
 const BATCH_MAX: usize = 128;
@@ -737,12 +754,16 @@ fn apply_writer_msg(
                 diesel::update(dsl::status_mutes.filter(dsl::device_id.eq(device_id)))
                     .set(dsl::in_snapshot.eq(0))
                     .execute(conn)?;
+                mute_debug("snapshot begin: all stored mutes marked unseen".to_string());
             } else {
                 let deleted = diesel::delete(
                     dsl::status_mutes
                         .filter(dsl::device_id.eq(device_id).and(dsl::in_snapshot.eq(0))),
                 )
                 .execute(conn)?;
+                mute_debug(format!(
+                    "snapshot end: pruned {deleted} mute(s) the replay did not send"
+                ));
                 if deleted > 0 {
                     cs.message_chats.insert("status@broadcast".to_string());
                 }
