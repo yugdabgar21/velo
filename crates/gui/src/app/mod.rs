@@ -1250,6 +1250,10 @@ pub struct WhatsAppApp {
     /// The broadcast grouped by author, against the message count it was
     /// built from.
     status_feed_cache: RefCell<Option<(usize, velo_core::StatusFeed)>>,
+    /// Whether the "Muted updates" list at the foot of the Status screen is
+    /// open. Collapsed by default, because the point of muting someone is not
+    /// being shown their updates.
+    pub(crate) status_muted_expanded: bool,
     /// Redraws the status feed when its next update lapses. A status is the
     /// one thing that changes with nothing happening.
     #[allow(dead_code)]
@@ -1839,6 +1843,7 @@ impl WhatsAppApp {
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_feed_cache: RefCell::new(None),
+            status_muted_expanded: false,
             mobile_panel: MobilePanel::default(),
             chat_filter: ChatFilter::default(),
             collapsed_communities: std::collections::HashSet::new(),
@@ -2295,6 +2300,7 @@ impl WhatsAppApp {
         let demands: Vec<crate::session::avatar::ChatDemand> = feed
             .authors()
             .iter()
+            .chain(feed.muted_authors())
             .filter_map(|author| self.find_chat(&author.jid))
             .take(MAX)
             .map(|chat| crate::session::avatar::ChatDemand {
