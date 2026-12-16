@@ -2125,6 +2125,47 @@ impl WhatsAppClient {
                 });
             }
             Event::Receipt(receipt) => {
+                // Diagnostics for the status badge: what a status receipt
+                // looks like on arrival, and whether the updates it names are
+                // already in the store. A receipt that lands before its rows
+                // is exactly the ordering the badge drift would come from.
+                // Self receipts are traced too, in case the phone addresses
+                // one to the author instead of the broadcast.
+                if receipt.source.chat.is_status_broadcast() {
+                    let mut rows_present = None;
+                    if let (Some(store), Ok(broadcast)) = (
+                        names.chat_store(),
+                        velo_core::STATUS_BROADCAST_JID.parse::<Jid>(),
+                    ) {
+                        let mut found = 0usize;
+                        for id in &receipt.message_ids {
+                            if matches!(store.message(&broadcast, id).await, Ok(Some(_))) {
+                                found += 1;
+                            }
+                        }
+                        rows_present = Some(found);
+                    }
+                    history::mute_debug_line(format!(
+                        "status receipt type={:?} from_me={} offline={} ids={} rows_present={rows_present:?}",
+                        receipt.r#type,
+                        receipt.source.is_from_me,
+                        receipt.offline,
+                        receipt.message_ids.len()
+                    ));
+                } else if matches!(
+                    &receipt.r#type,
+                    ReceiptType::ReadSelf | ReceiptType::PlayedSelf
+                ) {
+                    history::mute_debug_line(format!(
+                        "self receipt type={:?} chat={} sender={} from_me={} offline={} ids={}",
+                        receipt.r#type,
+                        receipt.source.chat.observe(),
+                        receipt.source.sender.observe(),
+                        receipt.source.is_from_me,
+                        receipt.offline,
+                        receipt.message_ids.len()
+                    ));
+                }
                 // A status read made on another of our devices, which in
                 // practice means the phone. The server fans our own receipts
                 // out to every linked device, so this is the other half of

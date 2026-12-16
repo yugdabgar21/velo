@@ -22,7 +22,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 /// DIAGNOSTIC (temporary): append one line to `velo-mute-debug.log` in the
 /// temp directory. Same diary as the store's; remove with the fix it serves.
-fn mute_debug_line(line: String) {
+pub(super) fn mute_debug_line(line: String) {
     use std::io::Write as _;
     let stamp = wacore::time::now_millis();
     let path = std::env::temp_dir().join("velo-mute-debug.log");
@@ -413,35 +413,53 @@ impl WhatsAppClient {
             return;
         };
         let mut removals: Vec<Vec<u8>> = Vec::new();
+        // Diagnostics: a SET record still carries its index inside, so one
+        // decrypt shows the exact spelling the server used and proves the
+        // index MAC routine against a real record. Bounded, because the
+        // first replay of a snapshot carries thousands of unrelated SETs.
+        let mut sets: Vec<(wa::SyncdRecord, Vec<u8>)> = Vec::new();
         for list in &lists {
             if list.name != whatsapp_rust::WAPatchName::RegularHigh {
                 continue;
             }
             for patch in &list.patches {
                 for mutation in &patch.mutations {
-                    if mutation
+                    let Some(rec) = mutation.record.as_option() else {
+                        continue;
+                    };
+                    let is_remove = mutation
                         .operation
-                        .is_some_and(|op| op == wa::syncd_mutation::SyncdOperation::REMOVE)
-                        && let Some(rec) = mutation.record.as_option()
-                        && let Some(index) = rec.index.as_option().and_then(|i| i.blob.as_deref())
-                    {
-                        removals.push(index.to_vec());
+                        .is_some_and(|op| op == wa::syncd_mutation::SyncdOperation::REMOVE);
+                    if is_remove {
+                        if let Some(index) = rec.index.as_option().and_then(|i| i.blob.as_deref()) {
+                            removals.push(index.to_vec());
+                        }
+                    } else if sets.len() < 200 {
+                        let key_id = rec
+                            .key_id
+                            .as_option()
+                            .and_then(|k| k.id.as_deref())
+                            .unwrap_or_default()
+                            .to_vec();
+                        sets.push((rec.clone(), key_id));
                     }
                 }
             }
         }
-        if removals.is_empty() {
+        if removals.is_empty() && sets.is_empty() {
             return;
         }
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        mute_debug_line(format!(
-            "raw removals in regular_high: {}",
-            removals
-                .iter()
-                .map(|mac| hex(mac))
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        if !removals.is_empty() {
+            mute_debug_line(format!(
+                "raw removals in regular_high: {}",
+                removals
+                    .iter()
+                    .map(|mac| hex(mac))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
         let forms = match chat_store.status_muted_authors().await {
             Ok(forms) => forms,
             Err(error) => {
@@ -456,6 +474,51 @@ impl WhatsAppClient {
                 return;
             }
         };
+        // Diagnostics: the status-mute SETs still carry their index inside.
+        // Decoding one shows the exact spelling the server used, and the
+        // record's own index MAC compared against the one recomputed from the
+        // decoded index is the end-to-end proof of the matching routine.
+        let mut decoded_sets = 0usize;
+        let mut mute_sets = 0usize;
+        for (record, key_id) in &sets {
+            for material in &materials {
+                let keys = wacore::appstate::keys::expand_app_state_keys(material);
+                let Ok((mutation, macs)) = wacore::appstate::decode_record(
+                    wa::syncd_mutation::SyncdOperation::SET,
+                    record,
+                    &keys,
+                    key_id,
+                    false,
+                ) else {
+                    continue;
+                };
+                decoded_sets += 1;
+                let Some(action) = mutation.action_value.as_ref() else {
+                    break;
+                };
+                let Some(mute) = action.user_status_mute_action.as_option() else {
+                    break;
+                };
+                mute_sets += 1;
+                let index_bytes = serde_json::to_vec(&mutation.index).unwrap_or_default();
+                let recomputed =
+                    wacore::appstate::hash::generate_index_mac(&index_bytes, &keys.index);
+                mute_debug_line(format!(
+                    "set status mute index={:?} muted={:?} mac_matches={} record_mac={}",
+                    mutation.index,
+                    mute.muted,
+                    recomputed == macs.index_mac,
+                    hex(&macs.index_mac)
+                ));
+                break;
+            }
+        }
+        if !sets.is_empty() {
+            mute_debug_line(format!(
+                "sets seen={} decoded={decoded_sets} status_mutes={mute_sets}",
+                sets.len()
+            ));
+        }
         let mut by_mac: std::collections::HashMap<Vec<u8>, String> =
             std::collections::HashMap::new();
         for form in &forms {
