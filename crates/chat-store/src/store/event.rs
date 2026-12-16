@@ -255,11 +255,6 @@ pub(super) fn apply_event(
                 .filter(schema::status_mutes::jid.eq_any(&candidates))
                 .select(schema::status_mutes::jid)
                 .load(conn)?;
-            // DIAGNOSTIC (temporary): what the store actually received.
-            crate::store::writer::mute_debug(format!(
-                "event muted={} jid={} full_sync={} key={key} candidates={candidates:?} stored={stored:?}",
-                update.muted, update.jid, update.from_full_sync
-            ));
             if update.muted {
                 // Seen by this replay (or this live change): the snapshot
                 // prune that ends a replay deletes only rows nothing has

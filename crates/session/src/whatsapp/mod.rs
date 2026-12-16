@@ -1429,6 +1429,10 @@ impl WhatsAppClient {
         // session before it began. This one is never sent on and never read —
         // holding it until `run_client` returns is the whole of its job.
         let (_session_over, stopping) = tokio::sync::watch::channel(());
+        // One nudge per burst, not one replay: the raw-removal lane signals
+        // this when it sees a change it cannot attribute, and the sync task
+        // coalesces whatever arrived while its last replay was running.
+        let status_mute_nudge = Arc::new(tokio::sync::Notify::new());
 
         let _call_advertisements = bot.client().acquire_raw_node_forwarding();
         bot.client().subscribe_handler(control_events).detach();
@@ -1442,6 +1446,7 @@ impl WhatsAppClient {
         bot.client().subscribe_handler(syncd_events).detach();
         {
             let chat_store = chat_store.clone();
+            let status_mute_nudge = status_mute_nudge.clone();
             let mut stopping = stopping.clone();
             crate::exec::spawn_owned(async move {
                 loop {
@@ -1449,7 +1454,12 @@ impl WhatsAppClient {
                         event = syncd_incoming.recv() => match event {
                             Ok(event) => {
                                 if let Event::RawNode(node) = &*event {
-                                    Self::handle_status_mute_removals(node, &chat_store).await;
+                                    Self::handle_status_mute_removals(
+                                        node,
+                                        &chat_store,
+                                        &status_mute_nudge,
+                                    )
+                                    .await;
                                 }
                             }
                             Err(_) => return,
@@ -1633,7 +1643,12 @@ impl WhatsAppClient {
         // behind a local read would delay every HistoryLoaded behind the
         // network. Connected asks for a full pass; live traffic asks per
         // sighted special chat; receipts and acks ask for nothing.
-        Self::spawn_status_mute_seed(bot.client(), chat_store.clone(), stopping.clone());
+        Self::spawn_status_mute_sync(
+            bot.client(),
+            chat_store.clone(),
+            status_mute_nudge,
+            stopping.clone(),
+        );
 
         Self::spawn_chat_name_resolver(
             bot.client(),
@@ -2125,47 +2140,6 @@ impl WhatsAppClient {
                 });
             }
             Event::Receipt(receipt) => {
-                // Diagnostics for the status badge: what a status receipt
-                // looks like on arrival, and whether the updates it names are
-                // already in the store. A receipt that lands before its rows
-                // is exactly the ordering the badge drift would come from.
-                // Self receipts are traced too, in case the phone addresses
-                // one to the author instead of the broadcast.
-                if receipt.source.chat.is_status_broadcast() {
-                    let mut rows_present = None;
-                    if let (Some(store), Ok(broadcast)) = (
-                        names.chat_store(),
-                        velo_core::STATUS_BROADCAST_JID.parse::<Jid>(),
-                    ) {
-                        let mut found = 0usize;
-                        for id in &receipt.message_ids {
-                            if matches!(store.message(&broadcast, id).await, Ok(Some(_))) {
-                                found += 1;
-                            }
-                        }
-                        rows_present = Some(found);
-                    }
-                    history::mute_debug_line(format!(
-                        "status receipt type={:?} from_me={} offline={} ids={} rows_present={rows_present:?}",
-                        receipt.r#type,
-                        receipt.source.is_from_me,
-                        receipt.offline,
-                        receipt.message_ids.len()
-                    ));
-                } else if matches!(
-                    &receipt.r#type,
-                    ReceiptType::ReadSelf | ReceiptType::PlayedSelf
-                ) {
-                    history::mute_debug_line(format!(
-                        "self receipt type={:?} chat={} sender={} from_me={} offline={} ids={}",
-                        receipt.r#type,
-                        receipt.source.chat.observe(),
-                        receipt.source.sender.observe(),
-                        receipt.source.is_from_me,
-                        receipt.offline,
-                        receipt.message_ids.len()
-                    ));
-                }
                 // A status read made on another of our devices, which in
                 // practice means the phone. The server fans our own receipts
                 // out to every linked device, so this is the other half of
