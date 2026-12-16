@@ -299,6 +299,7 @@ impl WhatsAppApp {
                         }
                         ChatAction::Archive(archive) => chat.archived = *archive,
                         ChatAction::MarkUnread => chat.manually_unread = true,
+                        ChatAction::UnmuteStatus => {}
                         ChatAction::Clear => {
                             chat.messages.clear();
                             chat.last_message = None;
@@ -347,6 +348,7 @@ fn chat_action_failed(action: &ChatAction) -> &'static str {
         ChatAction::MarkUnread => "Couldn't mark this chat unread.",
         ChatAction::Clear => "Couldn't clear this chat.",
         ChatAction::Delete => "Couldn't delete this chat.",
+        ChatAction::UnmuteStatus => "Couldn't unmute this contact's status updates.",
     }
 }
 

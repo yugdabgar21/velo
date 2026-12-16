@@ -295,7 +295,9 @@ use std::path::PathBuf;
 /// 47 adds CancelUpload and per-attempt UploadChanged session events.
 /// 48 adds `DaemonMessage::Quit`, which tells a front end to go with the
 /// daemon instead of restarting it.
-pub const PROTOCOL_VERSION: u32 = 48;
+/// 49 adds `ChatAction::UnmuteStatus`, which clears a contact's status mute on
+/// the server so the phone stops showing it too.
+pub const PROTOCOL_VERSION: u32 = 49;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///
