@@ -84,7 +84,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use log::{debug, error, info, warn};
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use velo_chat_store::ChatStore;
 use whatsapp_rust::PresencePolicy;
@@ -170,6 +170,10 @@ struct InterestedEventHandler {
     /// for the control lane, whose bounded mailbox call events depend on;
     /// the muted-status removal reader has its own lane for them.
     admit_sync_nodes: bool,
+    /// Set while this session's own muted-status replay is in flight. The
+    /// replay response carries historical removals that must not be read as
+    /// live unmutes or nudge another replay.
+    pause_sync_nodes: Option<Arc<AtomicBool>>,
 }
 
 impl EventHandler for InterestedEventHandler {
@@ -189,6 +193,10 @@ impl EventHandler for InterestedEventHandler {
             let node = node.get();
             let is_call_accept = node.tag == "call" && node.get_optional_child("accept").is_some();
             let is_sync = self.admit_sync_nodes
+                && !self
+                    .pause_sync_nodes
+                    .as_ref()
+                    .is_some_and(|paused| paused.load(Ordering::Acquire))
                 && (node.tag == "sync" || node.get_optional_child("sync").is_some());
             if !is_call_accept && !is_sync {
                 return;
@@ -217,6 +225,7 @@ fn interested_channel(
             inner: inner.clone(),
             interest,
             admit_sync_nodes: false,
+            pause_sync_nodes: None,
         }),
         receiver,
         inner,
@@ -237,6 +246,7 @@ fn interested_unbounded_channel(
             inner: inner.clone(),
             interest,
             admit_sync_nodes: false,
+            pause_sync_nodes: None,
         }),
         receiver,
         inner,
@@ -247,7 +257,9 @@ fn interested_unbounded_channel(
 /// burst of patch responses at startup cannot drop one the way the bounded
 /// control mailbox would. Its only consumer today is the muted-status
 /// removal reader; the nodes are admitted by shape, not by kind alone.
-fn interested_syncd_channel() -> (
+fn interested_syncd_channel(
+    pause_sync_nodes: Arc<AtomicBool>,
+) -> (
     Arc<InterestedEventHandler>,
     async_channel::Receiver<Arc<Event>>,
     Arc<ChannelEventHandler>,
@@ -259,6 +271,7 @@ fn interested_syncd_channel() -> (
             inner: inner.clone(),
             interest,
             admit_sync_nodes: true,
+            pause_sync_nodes: Some(pause_sync_nodes),
         }),
         receiver,
         inner,
@@ -1433,6 +1446,7 @@ impl WhatsAppClient {
         // this when it sees a change it cannot attribute, and the sync task
         // coalesces whatever arrived while its last replay was running.
         let status_mute_nudge = Arc::new(tokio::sync::Notify::new());
+        let status_mute_replay = Arc::new(AtomicBool::new(false));
 
         let _call_advertisements = bot.client().acquire_raw_node_forwarding();
         bot.client().subscribe_handler(control_events).detach();
@@ -1442,7 +1456,8 @@ impl WhatsAppClient {
         // library fetches is also a raw node, and the removals in it are the
         // only place an unmute exists (see `handle_status_mute_removals`).
         // Their own lane, so the bounded control mailbox never carries them.
-        let (syncd_events, syncd_incoming, _syncd_stats) = interested_syncd_channel();
+        let (syncd_events, syncd_incoming, _syncd_stats) =
+            interested_syncd_channel(status_mute_replay.clone());
         bot.client().subscribe_handler(syncd_events).detach();
         {
             let chat_store = chat_store.clone();
@@ -1647,6 +1662,7 @@ impl WhatsAppClient {
             bot.client(),
             chat_store.clone(),
             status_mute_nudge,
+            status_mute_replay,
             stopping.clone(),
         );
 
