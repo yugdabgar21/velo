@@ -8,7 +8,7 @@
 # workflow definition is resolved from the dispatched ref, so a file that lives
 # only on `main` is fragile that way. An input is not.
 name: Build mine
-run-name: "Build: ${{ inputs.ref }}${{ inputs.msg != '' && format(' — {0}', inputs.msg) || '' }}"
+run-name: "Build: ${{ inputs.ref }}${{ inputs.msg != '' && format(' - {0}', inputs.msg) || '' }}"
 
 on:
   workflow_dispatch:
