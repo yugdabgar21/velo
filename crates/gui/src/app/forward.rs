@@ -5,7 +5,6 @@ use super::*;
 use gpui::{AnyElement, SharedString};
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
-use gpui_component::Sizable as _;
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -1037,7 +1036,7 @@ impl WhatsAppApp {
             .collect();
         *picker.choices.borrow_mut() = row_choices.into_iter().flatten().collect();
         let empty = rows.is_empty();
-        let title = match picker.purpose {
+        let title = match &picker.purpose {
             Purpose::Forward { message_ids, .. } if message_ids.len() > 1 => "Forward messages to",
             Purpose::Forward { .. } => "Forward message to",
             Purpose::NewChat if picker.new_contact.is_some() => "New contact",
