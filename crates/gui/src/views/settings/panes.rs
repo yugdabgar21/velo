@@ -5,12 +5,14 @@
 //! a control that quietly does nothing — a switch that does not switch is a
 //! worse answer than an honest note about what is missing.
 
+use crate::theme::liquid_glass::LiquidSurface as _;
 use gpui::{
     AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div,
     prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 
 use velo_core::LogLevel;
@@ -303,7 +305,7 @@ pub fn card(lines: Vec<(String, String)>, metrics: Metrics, cx: &App) -> impl In
         .flex_col()
         .rounded(metrics.radius_md())
         .overflow_hidden()
-        .bg(cx.theme().secondary)
+        .glass_card(cx.theme().secondary, cx)
         .border_1()
         .border_color(cx.theme().border)
         .children(
@@ -366,7 +368,7 @@ fn pending(text: &'static str, metrics: Metrics, cx: &App) -> impl IntoElement +
         .gap(metrics.space_lg())
         .p(metrics.space_lg())
         .rounded(metrics.radius_md())
-        .bg(cx.theme().secondary)
+        .glass_card(cx.theme().secondary, cx)
         .border_1()
         .border_color(cx.theme().border)
         .child(
@@ -515,7 +517,7 @@ pub fn setting_card(
         .flex_col()
         .rounded(metrics.radius_lg())
         .overflow_hidden()
-        .bg(cx.theme().secondary)
+        .glass_card(cx.theme().secondary, cx)
         .children(rows.into_iter().enumerate().map(move |(ix, row)| {
             div()
                 .when(ix != last, |el| el.border_b_1().border_color(border))
@@ -704,7 +706,7 @@ fn privacy(entity: Entity<WhatsAppApp>, metrics: Metrics, cx: &App) -> AnyElemen
                 .gap(metrics.space_lg())
                 .p(metrics.space_lg())
                 .rounded(metrics.radius_md())
-                .bg(cx.theme().secondary)
+                .glass_card(cx.theme().secondary, cx)
                 .border_1()
                 .border_color(cx.theme().border)
                 .child(
@@ -770,11 +772,78 @@ fn storage(
 ) -> AnyElement {
     let usage = app.storage_usage(cx);
     let can_clear_media = usage.is_some_and(|u| u.media_files > 0);
+    let auto = crate::labs::current().auto_download;
+    let switch_row = |id: &'static str,
+                      title: &'static str,
+                      hint: &'static str,
+                      checked: bool,
+                      set: fn(&mut crate::labs::AutoDownload, bool)| {
+        let entity = entity.clone();
+        setting_row(
+            title,
+            Some(hint),
+            Switch::new(id)
+                .checked(checked)
+                .cursor_pointer()
+                .on_click(move |checked, _, cx| {
+                    let checked = *checked;
+                    entity.update(cx, |app, cx| {
+                        app.change_labs(move |labs| set(&mut labs.auto_download, checked), cx);
+                    });
+                }),
+            metrics,
+            cx,
+        )
+    };
+    let mut auto_rows = vec![
+        switch_row(
+            "auto-download-photos",
+            crate::tr!(AutoDownloadPhotos),
+            crate::tr!(AutoDownloadPhotosHint),
+            auto.photos,
+            |a, on| a.photos = on,
+        ),
+        switch_row(
+            "auto-download-audio",
+            crate::tr!(AutoDownloadAudio),
+            crate::tr!(AutoDownloadAudioHint),
+            auto.audio,
+            |a, on| a.audio = on,
+        ),
+        switch_row(
+            "auto-download-videos",
+            crate::tr!(AutoDownloadVideos),
+            crate::tr!(AutoDownloadVideosHint),
+            auto.videos,
+            |a, on| a.videos = on,
+        ),
+        switch_row(
+            "auto-download-documents",
+            crate::tr!(AutoDownloadDocuments),
+            crate::tr!(AutoDownloadDocumentsHint),
+            auto.documents,
+            |a, on| a.documents = on,
+        ),
+    ];
+    if crate::platform::download::SUPPORTS_SAVED_FILE_ACTIONS {
+        auto_rows.push(switch_row(
+            "auto-download-save-to-downloads",
+            crate::tr!(AutoDownloadSaveToDownloads),
+            crate::tr!(AutoDownloadSaveToDownloadsHint),
+            auto.save_to_downloads,
+            |a, on| a.save_to_downloads = on,
+        ));
+    }
 
     div()
         .flex()
         .flex_col()
         .gap(metrics.space_xxl())
+        .child(group(
+            label(crate::tr!(AutoDownloadMedia), metrics, cx),
+            setting_card(auto_rows, metrics, cx),
+            metrics,
+        ))
         .child(group(
             label(crate::tr!(OnDisk), metrics, cx),
             card(
@@ -977,9 +1046,7 @@ fn advanced(
         crate::updates::UpdateState::Available(release) => {
             format!("Velo {} is available.", release.version)
         }
-        crate::updates::UpdateState::Installing(version) => {
-            format!("Downloading Velo {version}…")
-        }
+        crate::updates::UpdateState::Installing(progress) => progress.label(),
         crate::updates::UpdateState::Failed(error) => format!("Couldn't check: {error}"),
     };
     let busy = matches!(
@@ -988,6 +1055,7 @@ fn advanced(
     );
     let check_entity = entity.clone();
     let install_entity = entity.clone();
+    let cancel_entity = entity.clone();
     let updates = crate::updates::SUPPORTED.then(|| {
         group(
             label("Updates", metrics, cx),
@@ -1001,6 +1069,21 @@ fn advanced(
                         .text_color(cx.theme().muted_foreground)
                         .child(status),
                 )
+                .when_some(state.progress(), |column, progress| {
+                    if let Some(percent) = progress.percent()
+                        && !progress.verifying
+                    {
+                        column.child(
+                            gpui_component::progress::Progress::new("update-download")
+                                .value(percent as f32),
+                        )
+                    } else {
+                        column.child(crate::components::parts::transfer_ring(
+                            "settings-update-activity".into(),
+                            cx,
+                        ))
+                    }
+                })
                 .child(
                     div()
                         .flex()
@@ -1015,6 +1098,16 @@ fn advanced(
                                         .update(cx, |app, cx| app.check_for_updates(true, cx));
                                 }),
                         )
+                        .when(state.progress().is_some_and(|p| !p.verifying), |row| {
+                            row.child(
+                                Button::new("cancel-update")
+                                    .label("Cancel download")
+                                    .outline()
+                                    .on_click(move |_, _, cx| {
+                                        cancel_entity.update(cx, |app, cx| app.cancel_update(cx));
+                                    }),
+                            )
+                        })
                         .when(state.available().is_some(), |row| {
                             row.child(
                                 Button::new("install-update")
@@ -1033,6 +1126,14 @@ fn advanced(
         .flex()
         .flex_col()
         .gap(metrics.space_xxl())
+        .when(!cfg!(target_family = "wasm"), |el| {
+            el.child(
+                Button::new("review-whats-new")
+                    .outline()
+                    .label(crate::tr!(NewsTitle))
+                    .on_click(move |_, _, cx| entity.update(cx, |app, cx| app.open_news(cx))),
+            )
+        })
         .children(updates)
         .child(diagnostics)
         .child(group(
@@ -1065,6 +1166,8 @@ fn shortcuts() -> Vec<(String, String)> {
         ("Next unread chat", format!("{alt} Shift ↓")),
         ("Contact info", format!("{ctrl} Shift I")),
         ("Shared files", format!("{ctrl} Shift D")),
+        (crate::tr!(QuickDocument), format!("{ctrl} O")),
+        (crate::tr!(QuickPalette), format!("{ctrl} Shift P")),
         ("Settings", format!("{ctrl} ,")),
         ("Mute microphone in a call", format!("{ctrl} Shift M")),
         ("Return to the call", format!("{ctrl} Shift C")),

@@ -566,6 +566,7 @@ impl WhatsAppApp {
         client.send_media_message(
             jid,
             crate::session::Attachment {
+                document: file.document,
                 bytes: file.bytes,
                 kind,
                 mime_type: file.mime_type,
@@ -574,6 +575,7 @@ impl WhatsAppApp {
             },
             local_id.clone(),
             quoted.clone(),
+            None,
         );
 
         let mut message =

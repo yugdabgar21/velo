@@ -49,15 +49,38 @@ pub fn apply(settings: &ThemeSettings, rem_size: f32, cx: &mut App) {
     // Radii the library resolves for its own controls. Ours come from
     // `Metrics`, which scales them with the base font; these two are the
     // library's equivalents of `radius_md` and `radius_xl` at that base.
-    theme.radius = px(10.0 * rem_size / 16.0);
-    theme.radius_lg = px(14.0 * rem_size / 16.0);
+    let metrics = super::Metrics::new(rem_size, settings.density);
+    theme.radius = metrics.radius_md();
+    theme.radius_lg = metrics.radius_xl();
 
     apply_palette(&mut theme.colors, palette);
+    if !settings.reduce_transparency
+        && super::liquid_glass::eligible(settings.preset, *palette, settings.wallpaper)
+    {
+        // GPUI Kit reads this colour directly for all context menus.
+        theme.colors.popover = theme.colors.popover.opacity(0.95);
+    }
     // The library's controls — buttons, checkboxes, switches — read a table
     // derived from the colours, not the colours themselves, and nothing
     // rebuilds it but a theme load. Without this a danger button kept the
     // stock theme's red, washed out against our surfaces.
     theme.tokens = gpui_component::theme::ThemeTokens::from(&theme.colors);
+
+    if super::liquid_glass::eligible(settings.preset, *palette, settings.wallpaper)
+        || (settings.preset == super::Preset::MirrorGlass
+            && *palette == settings.preset.palette()
+            && settings.wallpaper != super::wallpaper::Wallpaper::Plain)
+    {
+        // Keep Kit's native switch semantics, focus and reversible thumb spring.
+        // Choose both ends of the reflection against both track states.
+        let (off, thumb, highlight) = switch_colors(palette);
+        theme.tokens.switch.background = hsla(off).into();
+        theme.tokens.switch_thumb.background = gpui::linear_gradient(
+            155.,
+            gpui::linear_color_stop(hsla(highlight), 0.),
+            gpui::linear_color_stop(hsla(thumb), 1.),
+        );
+    }
 
     // Base owns scrollbars and resize handles and holds its own projection of
     // the theme; without this it keeps painting the previous palette.
@@ -120,8 +143,8 @@ fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
     apply_semantic_family(c, palette);
     apply_button_family(c, palette);
 
-    c.scrollbar = p(palette.background.mix(palette.foreground, 0.02));
-    c.scrollbar_thumb = p(palette.border);
+    c.scrollbar = gpui::transparent_black();
+    c.scrollbar_thumb = p(palette.muted_foreground).opacity(0.54);
     c.scrollbar_thumb_hover = p(palette.faint_foreground);
     c.progress_bar = p(palette.primary);
     c.slider_bar = p(palette.primary);
@@ -216,4 +239,50 @@ fn apply_button_family(c: &mut gpui_component::theme::ThemeColor, palette: &Pale
     c.button_info_hover = lift(palette.info);
     c.button_info_active = press(palette.info);
     c.button_info_foreground = p(palette.on(palette.info));
+}
+
+fn switch_colors(palette: &Palette) -> (Rgb, Rgb, Rgb) {
+    let on = palette.primary;
+    let thumb = palette.on(on);
+    let off = [
+        palette.muted_foreground,
+        palette.foreground,
+        palette.background,
+    ]
+    .into_iter()
+    .find(|&track| super::material::readable(thumb, track))
+    .unwrap_or(on);
+    let mut highlight = thumb;
+    for percent in (1..=16).rev() {
+        let stop = thumb.mix(on, percent as f32 / 100.);
+        if [on, off]
+            .into_iter()
+            .all(|track| switch_contrast(stop, track))
+        {
+            highlight = stop;
+            break;
+        }
+    }
+    (off, thumb, highlight)
+}
+
+fn switch_contrast(thumb: Rgb, track: Rgb) -> bool {
+    let (a, b) = (thumb.luminance(), track.luminance());
+    a.max(b) + 0.05 >= 3. * (a.min(b) + 0.05)
+}
+
+#[test]
+fn glass_switch_reflections_remain_distinct_in_both_positions() {
+    for preset in super::Preset::ALL {
+        if preset.is_liquid() || preset == super::Preset::MirrorGlass {
+            let palette = preset.palette();
+            let (off, thumb, highlight) = switch_colors(&palette);
+            assert_ne!(thumb, highlight, "{preset:?}");
+            for track in [off, palette.primary] {
+                for stop in [thumb, highlight] {
+                    assert!(switch_contrast(stop, track), "{preset:?} {stop} on {track}");
+                }
+            }
+        }
+    }
 }

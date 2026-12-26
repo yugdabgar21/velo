@@ -54,9 +54,10 @@ pub use link::Link;
 #[cfg(feature = "legacy-protocol")]
 pub use protocol::{
     AccountIdentity, AccountOverview, AccountStatus, AccountsSnapshot, AvatarDemand, CallAction,
-    CallDeviceAction, CallDeviceReply, CameraPreviewFrame, ChatAction, ChatSummary, ClientRequest,
-    ClientScope, ConnectionState, ContactSummary, DaemonEvent, DaemonMessage, Download,
-    EditMessage, EnsureAvatars, FileMatch, GroupMembers, InstallPlugin, LoadChats, LoadMessages,
+    CallDeviceAction, CallDeviceReply, CameraPreviewFrame, ChannelInfo, ChannelInvitePreview,
+    ChannelRef, ChatAction, ChatSummary, ClientRequest, ClientScope, ConnectionState,
+    ContactSummary, DaemonEvent, DaemonMessage, Download, EditMessage, EnsureAvatars, FileMatch,
+    GroupInvitePreview, GroupMembers, InstallPlugin, JoinedInvite, LoadChats, LoadMessages,
     MarkAudioPlayed, MarkRead, MarkStatusWatched, MessageInfoRequest, MessagePreview, PageCursor,
     PairingCode, ProtocolError, Repeat, Request, RequestId, RevokeMessage, ScheduledMessage,
     SendAudio, SendContact, SendMedia, SendPoll, SendReaction, SendText, StarMessage,

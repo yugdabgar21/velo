@@ -41,10 +41,15 @@ mod receipts;
 mod rich_text;
 mod status;
 mod system_notice;
+mod whatsapp_links;
 pub use group_membership::{
     GroupMembership, MembershipAction, NoticeParticipant, format_phone_jid,
 };
 mod video;
+
+/// Maximum plaintext length of a desktop document. Buffered uploads have
+/// their own smaller ceiling, including all browser-originated payloads.
+pub const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub use account::{AccountId, InvalidAccountId};
 pub use app_state::{AppState, CachedQrCode, Fault, Issued, Lifetime, Recovery};
@@ -66,18 +71,21 @@ pub use chat::DELETED_PLACEHOLDER;
 pub use chat::STATUS_BROADCAST_JID;
 pub use chat::{
     Chat, ChatMessage, DownloadableMedia, GroupHierarchy, MediaContent, MediaType, OutgoingMedia,
-    PollContent, ReleasedMedia, Resend, SubgroupKind,
+    PollContent, ReleasedMedia, Resend, SubgroupKind, download_cache_key,
 };
-pub use chat::{fallback_chat_name, fallback_sender_name};
+pub use chat::{fallback_chat_name, fallback_sender_name, is_phone_label, outranks_label};
 pub use events::{AvatarOutcome, AvatarResolution, ReceiptType, UiEvent, UploadPhase};
-pub use group::{GroupMember, GroupRoster, PostingBlock};
+pub use group::{
+    GroupApplication, GroupCommand, GroupMember, GroupReply, GroupRoster, GroupSummary,
+    ParticipantChange, PostingBlock,
+};
 pub use links::{LinkSpan, find_links as find_message_links, find_links_in};
 pub use log_level::{LogLevel, UnknownLogLevel};
 pub use media_budget::{
     DECODED_IMAGE_BUDGET_BYTES, MAX_AVATAR_DIMENSION, MAX_AVATAR_PIXELS,
     RETAINED_MEDIA_BUDGET_BYTES, WEB_MEDIA_BUDGET_BYTES,
 };
-pub use mentions::format_mentions;
+pub use mentions::{OutgoingMentions, format_mentions};
 pub use message_status::MessageStatus;
 pub use plugin::{PluginAction, PluginNode, PluginRoot, PluginSlot, PluginSurface, PluginWidget};
 pub use presence::{
@@ -94,6 +102,7 @@ mod call_history;
 pub use call_history::CallHistoryEntry;
 pub use system_notice::{CallOutcome, CallRecord, SystemNotice, format_duration};
 pub use video::{CallVideo, CallVideoFrame, VideoStream};
+pub use whatsapp_links::{WhatsAppInvite, parse_whatsapp_invite};
 
 mod business;
 pub use business::{BusinessAction, BusinessButton, BusinessContent, BusinessKind};

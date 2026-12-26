@@ -293,7 +293,27 @@ use std::path::PathBuf;
 /// clicked notification opening its chat.
 /// 46 adds addressed message pin operations and tray navigation.
 /// 47 adds CancelUpload and per-attempt UploadChanged session events.
-pub const PROTOCOL_VERSION: u32 = 47;
+/// 48 adds confirmed group member changes to ChatAction.
+/// 49 adds actor-bound group operations with private correlated responses.
+/// 50 requires streaming consumption of oversized native document stages.
+/// Older daemons would read the entire stage into memory.
+/// 51 adds `DaemonMessage::Quit`, which tells a front end to go with the
+/// daemon instead of restarting it.
+/// 52 adds `ChatAction::UnmuteStatus`, which clears a contact's status mute on
+/// the server so the phone stops showing it too.
+/// 53 adds `ListChannels`, `GetChannelInfo`, `JoinChannel` and `LeaveChannel`.
+/// A v52 daemon cannot list, describe, follow or unfollow a channel for the
+/// desktop window.
+///
+/// 54 adds `SendText.mentions`. A v53 daemon would ignore the field and
+/// deliver a group `@` as plain text, so the window and the daemon have to
+/// agree before a mention is a mention.
+///
+/// 55 turns `SendText.mentions` into members plus an everyone flag, adds
+/// opening invite links, and adds `CallDeviceAction::Audio`. A v54 daemon
+/// would refuse a message that mentions somebody and could not say what a
+/// call's microphone is doing.
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///
@@ -463,16 +483,8 @@ pub fn media_path(key: &str) -> Option<PathBuf> {
 /// the file in a linear memory that has a ceiling of its own — to be told a
 /// number it could have asked for.
 ///
-/// Sized for what actually goes through here: a voice note, a photo, a
-/// document, a clip. Not a film, which is a different design — the payload is
-/// read into the daemon's memory whole, because a partly staged file under a
-/// key a send is about to name is worse than a refused one.
-///
-/// Enforced in three places, which is not three rules: the daemon's write
-/// endpoint refuses a longer body because it must, a front end refuses a file
-/// at the chooser because that is where somebody can be told, and the one
-/// staging path every payload passes through refuses anything else because
-/// otherwise this sentence would be true of one transport and not the others.
+/// Native document sends above this limit use file-backed staging up to
+/// velo_core::MAX_DOCUMENT_BYTES. HTTP and all buffered payloads retain this cap.
 pub const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The prefix a *daemon-global* staged payload is filed under.

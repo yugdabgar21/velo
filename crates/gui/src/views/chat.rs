@@ -1,6 +1,6 @@
 //! The connected view: sidebar, conversation, and whatever floats over them.
 
-use gpui::AnimationExt as _;
+use crate::theme::liquid_glass;
 use gpui::{
     AnyElement, App, AppContext, Axis, Context, DragMoveEvent, Entity, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
@@ -40,12 +40,18 @@ pub fn render_connected_view(
     app.ensure_file_drop(cx);
     app.ensure_input_area(window, cx);
     app.ensure_chat_search_input(window, cx);
+    if app.destination() == Destination::Channels {
+        app.ensure_channel_follow_input(window, cx);
+        app.refresh_channels(cx);
+    }
     // Before anything reads a plugin's tree: a field the plugin added this
     // frame needs somewhere to hold what is typed into it, and only the
     // render pass knows which widgets are on screen.
     app.sync_plugin_fields(window, cx);
 
     let layout = app.responsive_layout(window, cx);
+    let fraction = app.rail_motion.sample(layout.rail_expanded(), window, cx);
+    let layout = layout.with_rail_fraction(fraction);
     let entity = cx.entity().clone();
     // Built here, where the app is still reachable: a header component takes
     // neither the app nor a `Context`, and drawing a plugin's widget needs
@@ -73,6 +79,8 @@ pub fn render_connected_view(
                     entity.update(cx, |app, cx| {
                         app.shared_files_open = !app.shared_files_open;
                         if app.shared_files_open {
+                            app.member_search = None;
+                            app.group_panel = None;
                             app.contact_info_open = false;
                         }
                         cx.notify();
@@ -82,14 +90,24 @@ pub fn render_connected_view(
         );
     }
     let selected_jid = app.selected_destination_jid();
+    // On compact windows a details page replaces the conversation. Do not
+    // mark covered messages as read or leave an invisible composer focused.
+    let details = layout.show_chat_area()
+        && app.destination().has_conversations()
+        && selected_jid.as_deref().is_some_and(|jid| app.has_chat(jid));
+    let info_open = details && app.contact_info_open;
+    let files_open = details && !info_open && app.shared_files_open;
+    let compact_details = (info_open || files_open) && !layout.can_show_details();
     // Cloned rather than borrowed: building the timeline's rows below needs
     // the app mutably, and these are handles — a clone is a refcount.
     let chat_list_scroll = app.chat_list_scroll().clone();
     let chat_list_focus = app.chat_list_focus().clone();
     let chat_search_input = app.chat_search_input(cx).cloned();
+    let channel_follow = app.channel_follow_input().cloned();
 
     let message_list = app.message_list().clone();
     let away_from_latest = app.away_from_latest;
+    let jump_count = app.jump_badge_count();
     let input_area = app.input_area();
     // The composer draws itself into the slot the layout gave it, and only
     // this side knows what that is: left to its own defaults it used the
@@ -107,6 +125,7 @@ pub fn render_connected_view(
     // visible than a chat on another screen.
     let visible = (app.destination().has_conversations()
         && layout.show_chat_area()
+        && !compact_details
         && !app.paste_preview_showing()
         && app.media_viewer(cx).is_none())
     .then(|| selected_jid.clone())
@@ -131,8 +150,13 @@ pub fn render_connected_view(
         unread_count: app.unread_chat_count(),
         is_searching: app.is_searching(cx),
         search_input: chat_search_input.as_ref(),
+        channel_follow: channel_follow.as_ref(),
         media: media.clone(),
-        message_hits: app.global_search.hits.clone(),
+        message_hits: if app.global_search.hits.is_empty() {
+            Vec::new()
+        } else {
+            app.global_search.visible_hits(&crate::labs::current())
+        },
         message_hits_loading: app.global_search.loading,
     };
     // A filter that matches none of the chats this window holds is not the
@@ -208,12 +232,57 @@ pub fn render_connected_view(
         } else {
             SharedString::from(app.author_label(open_chat.as_deref(), &message))
         };
-        let is_loading =
-            app.awaiting_cached_media(&viewer.jid, &message) || app.is_downloading(&message.id);
+        let is_loading = app.awaiting_cached_media(&viewer.jid, &message)
+            || app.is_downloading(&message.id)
+            || app.is_document_downloading(&message.id);
         Some(
             render_media_viewer(
                 viewer,
                 ViewerProps {
+                    immersive: app.viewer_focus_mode.is_some(),
+                    thumbnails: if app.viewer_focus_mode.is_none() && viewer.can_step() {
+                        let start = viewer
+                            .current
+                            .saturating_sub(2)
+                            .min(viewer.items.len().saturating_sub(5));
+                        let nearby = &viewer.items[start..(start + 5).min(viewer.items.len())];
+                        let mut next = nearby.iter().peekable();
+                        let mut strip = Vec::new();
+                        if let Some(chat) = app.find_chat(&viewer.jid) {
+                            for msg in &chat.messages {
+                                let Some(id) = next.peek() else {
+                                    break;
+                                };
+                                if &msg.id != *id {
+                                    continue;
+                                }
+                                next.next();
+                                if msg.revoked || crate::labs::hidden_by_delete(msg) {
+                                    continue;
+                                }
+                                let source = msg
+                                    .media
+                                    .as_ref()
+                                    .filter(|m| {
+                                        !m.data.is_empty()
+                                            && m.media_type == velo_core::MediaType::Image
+                                    })
+                                    .and_then(|m| {
+                                        app.get_decoded_image(&msg.id, m, cx).map(|image| {
+                                            if m.data_is_preview {
+                                                image.preview_source(true)
+                                            } else {
+                                                image.tile_source(true)
+                                            }
+                                        })
+                                    });
+                                strip.push((msg.id.clone(), source));
+                            }
+                        }
+                        strip
+                    } else {
+                        Vec::new()
+                    },
                     message,
                     image,
                     preview,
@@ -313,6 +382,7 @@ pub fn render_connected_view(
         composer: destination.has_conversations()
             && layout.show_chat_area()
             && open_chat.is_some()
+            && !compact_details
             && !is_offline,
         viewer: viewer.is_some(),
         paste_preview: false,
@@ -334,14 +404,17 @@ pub fn render_connected_view(
     // draws the name alone, as it did before there was anything to draw.
     let members = open_chat.as_deref().and_then(|jid| app.group_members(jid));
     // Why the message box would only fail here, when the daemon has said.
-    let posting_blocked = members.and_then(|roster| roster.posting_blocked);
+    let composer_access = composer_access(open_chat.as_deref(), members);
     // The two panes, whichever destination they belong to.
     let panes = div()
         .flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .bg(cx.theme().sidebar)
+        .when(
+            !crate::theme::material::native_enabled(cx) && !liquid_glass::active(cx),
+            |el| el.bg(cx.theme().sidebar),
+        )
         .when(layout.show_sidebar(), |el| {
             let sidebar = match status_list {
                 Some(props) => {
@@ -396,6 +469,13 @@ pub fn render_connected_view(
                             .child(
                                 resize_handle("chat-sidebar-divider", Axis::Horizontal)
                                     .inside(HandleEdge::Trailing)
+                                    .with_appearance(std::rc::Rc::new(|handle,_,cx|{
+                                        let accent=cx.theme().primary;
+                                        let active=handle.is_active();
+                                        Some(div().size_full().flex().items_center().justify_center()
+                                            .child(div().flex_none().w(crate::theme::ActiveProductTheme::product(cx).metrics.space_xxs()).h(gpui::relative(0.10)).rounded_full().bg(accent).opacity(if active {1.} else {0.}).group_hover("handle",|s|s.opacity(0.7)))
+                                            .into_any_element())
+                                    }))
                                     .on_drag(ResizeSidebar, |_, _, _, cx| cx.new(|_| ResizeSidebar))
                                     .on_double_click(move |_, _, cx| {
                                         reset_entity.update(cx, |app, cx| {
@@ -407,7 +487,7 @@ pub fn render_connected_view(
                     }),
             )
         })
-        .when(layout.show_chat_area(), |el| {
+        .when(layout.show_chat_area() && !compact_details, |el| {
             if destination == Destination::Status {
                 el.child(render_status_view(status_view, entity.clone(), layout, cx))
             } else {
@@ -419,15 +499,19 @@ pub fn render_connected_view(
                         typing: typing.as_ref(),
                         availability: availability.as_ref(),
                         members,
+                        channel_subscribers: selected_chat
+                            .and_then(|chat| app.channel_info(&chat.jid))
+                            .map(|info| info.subscriber_count),
                         search_bar,
                         input_area,
                         can_send,
-                        posting_blocked,
+                        composer_access,
                         offline_recovery,
                         is_own_number,
                         plugin_actions,
                         media: media.clone(),
                         away_from_latest,
+                        jump_count,
                         scheduled: {
                             let here = app.scheduled_here();
                             here.first().map(|first| (here.len(), first.at_ms))
@@ -441,74 +525,74 @@ pub fn render_connected_view(
             }
         });
 
-    let info_open = app.contact_info_open && layout.can_show_details() && layout.show_chat_area();
+    let details_frame = || {
+        div()
+            .flex()
+            .h_full()
+            .when(compact_details, |el| el.flex_1().min_w_0())
+            .when(!compact_details, |el| {
+                el.flex_shrink_0().w(layout.metrics().details_width())
+            })
+    };
     let panes = panes.when(info_open, |el| {
         el.children(selected_chat.map(|chat| {
             crate::motion::slide_in_right(
-                div()
-                    .flex()
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(super::contact_info::render(
-                        chat,
-                        app.group_members(&chat.jid),
-                        &|jid| app.find_chat(jid).and_then(|c| c.avatar_cache_key.clone()),
-                        app.is_own_number(&chat.jid),
-                        app.is_connected() && !chat.is_group,
-                        app.known_phone(&chat.jid),
-                        chat.messages
-                            .iter()
-                            .rev()
-                            .filter(|m| !m.revoked)
-                            .filter_map(|m| {
-                                let media = m.media.as_ref()?;
-                                if !matches!(
-                                    media.media_type,
-                                    velo_core::MediaType::Image | velo_core::MediaType::Video
-                                ) || media.data.is_empty()
-                                {
-                                    return None;
-                                }
-                                let image = app.get_decoded_image(&m.id, media, cx)?;
-                                Some((m.id.clone(), image.source(false)))
-                            })
-                            .take(4)
-                            .collect(),
-                        entity.clone(),
-                        media.clone(),
-                        *layout.metrics(),
-                        cx,
-                    )),
+                details_frame().child(super::contact_info::render(
+                    chat,
+                    app.group_members(&chat.jid),
+                    app.member_search.as_ref(),
+                    app.group_panel.as_ref(),
+                    app.loading_members(&chat.jid),
+                    app.is_own_number(&chat.jid),
+                    app.is_connected(),
+                    app.known_phone(&chat.jid),
+                    app.channel_info(&chat.jid),
+                    chat.messages
+                        .iter()
+                        .rev()
+                        .filter(|m| !m.revoked)
+                        .filter_map(|m| {
+                            let media = m.media.as_ref()?;
+                            if !matches!(
+                                media.media_type,
+                                velo_core::MediaType::Image | velo_core::MediaType::Video
+                            ) || media.data.is_empty()
+                            {
+                                return None;
+                            }
+                            let image = app.get_decoded_image(&m.id, media, cx)?;
+                            Some((m.id.clone(), image.source(false)))
+                        })
+                        .take(4)
+                        .collect(),
+                    entity.clone(),
+                    media.clone(),
+                    *layout.metrics(),
+                    cx,
+                )),
                 "contact-info-in",
                 layout.metrics().space_xxl(),
             )
         }))
     });
-    let panes = panes.when(
-        !info_open && show_details_toggle && app.shared_files_open && layout.show_chat_area(),
-        |el| {
-            el.children(selected_chat.map(|chat| {
-                // Slides in from the edge it lives on when opened.
-                crate::motion::slide_in_right(
-                    div()
-                        .flex()
-                        .h_full()
-                        .flex_shrink_0()
-                        .child(super::shared_files::render(
-                            app,
-                            chat,
-                            app.shared_files_filter,
-                            app.can_load_older_shared_files(&chat.jid, cx),
-                            entity.clone(),
-                            *layout.metrics(),
-                            cx,
-                        )),
-                    "shared-files-in",
-                    layout.metrics().space_xxl(),
-                )
-            }))
-        },
-    );
+    let panes = panes.when(files_open, |el| {
+        el.children(selected_chat.map(|chat| {
+            // Slides in from the edge it lives on when opened.
+            crate::motion::slide_in_right(
+                details_frame().child(super::shared_files::render(
+                    app,
+                    chat,
+                    app.shared_files_filter,
+                    app.can_load_older_shared_files(&chat.jid, cx),
+                    entity.clone(),
+                    *layout.metrics(),
+                    cx,
+                )),
+                "shared-files-in",
+                layout.metrics().space_xxl(),
+            )
+        }))
+    });
 
     // A strip down the side where there is width for one, a bar across the
     // foot where there is not — and on a phone only while the list is on
@@ -562,9 +646,7 @@ pub fn render_rail(
             app.unread_destination_count(Destination::Communities),
         ],
         app.account_summary(),
-        app.update
-            .available()
-            .map(|release| release.version.clone()),
+        &app.update,
         entity,
         layout,
         cx,
@@ -589,6 +671,40 @@ pub fn render_call_overlay(
     )
 }
 
+/// What the composer's slot shows in the open conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerAccess {
+    /// Ordinary conversation: show the composer.
+    Open,
+    /// A group or channel whose posting permission has not been confirmed.
+    Checking,
+    /// A group or channel where this account may not post.
+    Blocked(velo_core::PostingBlock),
+}
+
+/// Decide whether the composer belongs in this conversation.
+///
+/// Groups and channels stay closed until the daemon confirms permission, so a
+/// cached roster or a failed lookup cannot show a message box that only fails
+/// on send. Direct chats are not restricted and never wait on a roster.
+fn composer_access(jid: Option<&str>, roster: Option<&velo_core::GroupRoster>) -> ComposerAccess {
+    let Some(jid) = jid else {
+        return ComposerAccess::Open;
+    };
+    let restricted = jid.contains("@g.us") || jid.contains("@newsletter");
+    if !restricted {
+        return ComposerAccess::Open;
+    }
+    match roster {
+        Some(roster) => match roster.posting_blocked {
+            Some(block) => ComposerAccess::Blocked(block),
+            None if roster.posting_known => ComposerAccess::Open,
+            None => ComposerAccess::Checking,
+        },
+        None => ComposerAccess::Checking,
+    }
+}
+
 /// Everything the conversation pane draws, gathered by the caller so this
 /// stays a function of one frame's state.
 struct ChatAreaProps<'a> {
@@ -600,15 +716,16 @@ struct ChatAreaProps<'a> {
     /// Who is in the open conversation, when it is a group the daemon has
     /// answered for.
     members: Option<&'a velo_core::GroupRoster>,
+    /// Subscriber count for a channel, once the daemon has answered.
+    channel_subscribers: Option<u64>,
     search_bar: Option<gpui::AnyElement>,
     input_area: Option<Entity<InputAreaView>>,
     /// How many messages are scheduled here, and when the next one goes.
     scheduled: Option<(usize, i64)>,
     /// Whether anything can be sent from here at all.
     can_send: bool,
-    /// Why this account may not post in the open group or channel: the
-    /// message box gives way to a line saying so, as on the phone.
-    posting_blocked: Option<velo_core::PostingBlock>,
+    /// Whether the message box belongs here, and why not when it does not.
+    composer_access: ComposerAccess,
     offline_recovery: Option<OfflineRecovery>,
     /// Whether the open conversation is with this account's own number.
     is_own_number: bool,
@@ -622,6 +739,8 @@ struct ChatAreaProps<'a> {
     media: Option<std::sync::Arc<dyn crate::session::MediaCache>>,
     /// Scrolled up from the newest message: show the jump-back button.
     away_from_latest: bool,
+    /// New or unread messages waiting below the fold.
+    jump_count: u32,
 }
 
 fn render_chat_area(
@@ -638,14 +757,16 @@ fn render_chat_area(
         typing,
         availability,
         members,
+        channel_subscribers,
         search_bar,
         input_area,
         can_send,
-        posting_blocked,
+        composer_access,
         offline_recovery,
         is_own_number,
         plugin_actions,
         away_from_latest,
+        jump_count,
         media,
         scheduled,
     } = props;
@@ -659,7 +780,10 @@ fn render_chat_area(
     base.flex()
         .flex_col()
         .h_full()
-        .bg(cx.theme().background)
+        .when(
+            !crate::theme::material::native_enabled(cx) && !liquid_glass::active(cx),
+            |el| el.bg(cx.theme().background),
+        )
         .map(|el| match selected_chat {
             // Centred by the same container the startup screens use, which
             // is also the one that does not clip what it centres: an empty
@@ -667,7 +791,11 @@ fn render_chat_area(
             None => el.child(crate::motion::fade_in(
                 div().size_full().child(
                     super::centered_view("empty-conversation", metrics.space_xxxl())
-                        .surface(cx.theme().background)
+                        .surface(if liquid_glass::active(cx) {
+                            cx.theme().background.opacity(0.85)
+                        } else {
+                            cx.theme().background
+                        })
                         .child(
                             EmptyState::new(crate::tr!(PickAConversation))
                                 .icon(ProductIcon::VeloMark)
@@ -685,17 +813,28 @@ fn render_chat_area(
                                 )
                                 .shortcut("↑ ↓", crate::tr!(MoveBetweenChats)),
                         )
-                        .child(render_why_velo(metrics, cx)),
+                        .child(render_start_actions(metrics)),
                 ),
                 "empty-conversation-in",
             )),
             Some(chat) => {
                 let is_group = chat.is_group;
+                // Only overlap the base row. A multiline field, reply or emoji
+                // tray still takes its extra height from the timeline.
+                let floating = input_area.is_some()
+                    && offline_recovery.is_none()
+                    && composer_access == ComposerAccess::Open;
+                let overlap = if floating && scheduled.is_none() && message_cache.is_some() {
+                    layout.input_area_height() + metrics.space_sm()
+                } else {
+                    gpui::Pixels::default()
+                };
                 el.child(render_chat_header(
                     chat,
                     typing,
                     availability,
                     members,
+                    channel_subscribers,
                     is_own_number,
                     can_send,
                     entity.clone(),
@@ -747,38 +886,49 @@ fn render_chat_area(
                     render_return_banner(name, elapsed, entity.clone(), metrics, cx)
                 }))
                 .children(message_cache.map(|cache| {
-                    // Keyed by the chat, so switching conversations fades the
-                    // new one in rather than cutting to it.
+                    // Keep row state scoped to this chat, but paint the cached
+                    // timeline in full on the first frame, even on rapid switches.
                     let jump_entity = entity.clone();
-                    crate::motion::fade_in(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .relative()
-                            .child(render_message_list(
-                                cache,
-                                message_list,
-                                entity.clone(),
-                                SharedString::from(chat.jid.clone()),
-                                is_group,
-                                is_own_number,
-                                layout,
-                                cx,
-                            ))
-                            // Scrolled up: a round button back to the newest
-                            // message, where WhatsApp keeps its own.
-                            .when(away_from_latest, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .right(metrics.space_xl())
-                                        .bottom(metrics.space_lg())
-                                        .child(crate::motion::pop_in(
-                                            gpui_component::button::Button::new("jump-to-latest")
+                    div()
+                        .id(SharedString::from(format!("chat-in-{}", chat.jid)))
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .relative()
+                        .child(render_message_list(
+                            cache,
+                            message_list,
+                            entity.clone(),
+                            SharedString::from(chat.jid.clone()),
+                            is_group,
+                            is_own_number,
+                            layout,
+                            overlap,
+                            cx,
+                        ))
+                        // Scrolled up: a round button back to the newest
+                        // message, where WhatsApp keeps its own.
+                        .when(away_from_latest, |el| {
+                            let jump_tip = if jump_count > 0 {
+                                crate::tr!(jump_new_messages, jump_count)
+                            } else {
+                                crate::tr!(JumpToLatest).to_string()
+                            };
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(metrics.space_xl())
+                                    .bottom(metrics.space_lg() + overlap)
+                                    .child(crate::motion::pop_in(
+                                        div()
+                                            .relative()
+                                            .child(
+                                                gpui_component::button::Button::new(
+                                                    "jump-to-latest",
+                                                )
                                                 .icon(gpui_component::IconName::ChevronDown)
-                                                .tooltip("Jump to the latest message")
+                                                .tooltip(jump_tip)
                                                 .rounded_full()
                                                 .size(metrics.icon_button() * 1.15)
                                                 .shadow_md()
@@ -787,28 +937,72 @@ fn render_chat_area(
                                                         app.jump_to_latest(cx)
                                                     });
                                                 }),
-                                            "jump-to-latest-in",
-                                        )),
-                                )
-                            }),
-                        gpui::ElementId::Name(format!("chat-in-{}", chat.jid).into()),
-                    )
+                                            )
+                                            .when(jump_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(metrics.scaled(-4.))
+                                                        .right(metrics.scaled(-4.))
+                                                        .min_w(metrics.scaled(18.))
+                                                        .h(metrics.scaled(18.))
+                                                        .px(metrics.space_xs())
+                                                        .rounded_full()
+                                                        .bg(cx.theme().primary)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .font_features(
+                                                            crate::components::parts::tabular(),
+                                                        )
+                                                        .text_size(metrics.text_micro())
+                                                        .text_color(cx.theme().primary_foreground)
+                                                        .child(if jump_count > 99 {
+                                                            "99+".to_string()
+                                                        } else {
+                                                            jump_count.to_string()
+                                                        }),
+                                                )
+                                            }),
+                                        "jump-to-latest-in",
+                                    )),
+                            )
+                        })
                 }))
                 .map(|el| {
                     if let Some(recovery) = offline_recovery {
                         el.child(render_offline_strip(entity.clone(), recovery, metrics, cx))
-                    } else if let Some(block) = posting_blocked {
-                        el.child(render_posting_strip(block, metrics, cx))
                     } else {
-                        el.children(scheduled.map(|(count, next)| {
-                            crate::app::scheduling::render_scheduled_strip(
-                                count,
-                                next,
-                                entity.clone(),
-                                cx,
-                            )
-                        }))
-                        .children(input_area)
+                        match composer_access {
+                            ComposerAccess::Blocked(block) => {
+                                el.child(render_posting_strip(block, metrics, cx))
+                            }
+                            ComposerAccess::Checking => {
+                                el.child(render_posting_checking_strip(metrics, cx))
+                            }
+                            ComposerAccess::Open => el
+                                .children(scheduled.map(|(count, next)| {
+                                    crate::app::scheduling::render_scheduled_strip(
+                                        count,
+                                        next,
+                                        entity.clone(),
+                                        cx,
+                                    )
+                                }))
+                                .children(input_area.map(|input| {
+                                    if floating {
+                                        div()
+                                            .flex_shrink_0()
+                                            .mx(metrics.space_md())
+                                            .mb(metrics.space_sm())
+                                            .mt(-overlap)
+                                            .child(input)
+                                            .into_any_element()
+                                    } else {
+                                        input.into_any_element()
+                                    }
+                                })),
+                        }
                     }
                 })
                 .on_drop({
@@ -823,78 +1017,49 @@ fn render_chat_area(
         })
 }
 
-/// Three reasons Velo is worth having, on the screen everyone sees first.
-///
-/// Each card rises in a beat after the one before, so the row reads left to
-/// right instead of appearing as a block.
-fn render_why_velo(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
-    let cards = [
-        (
-            ProductIcon::VeloMark,
-            "Light and instant",
-            "Native Rust drawn on your GPU. No browser inside, a fraction of the memory.",
-        ),
-        (
-            ProductIcon::Sticker,
-            "60 stickers built in",
-            "Hinglish, English and meme packs, plus every sticker from your chats.",
-        ),
-        (
-            ProductIcon::MessageSquare,
-            "Private by design",
-            "End-to-end encrypted like WhatsApp Web. Your chats stay on this PC.",
-        ),
-    ];
-    let mut row = div()
-        .mt(metrics.space_xxl())
+/// Keep the first screen useful when a conversation is closed.
+/// Dispatch the same actions as the keyboard bindings so focus is consistent.
+fn render_start_actions(metrics: Metrics) -> impl IntoElement + use<> {
+    let (new_key, commands_key) = if cfg!(target_os = "macos") {
+        ("⌘N", "⇧⌘P")
+    } else {
+        ("Ctrl N", "Ctrl Shift P")
+    };
+    div()
+        .mt(metrics.space_xl())
         .flex()
         .flex_wrap()
         .justify_center()
-        .gap(metrics.space_lg());
-    for (index, (icon, title, body)) in cards.into_iter().enumerate() {
-        let card = div()
-            .w(metrics.call_card_width() * 0.62)
-            .p(metrics.space_lg())
-            .rounded(metrics.radius_xl())
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
-            .flex()
-            .flex_col()
-            .gap(metrics.space_sm())
-            .child(
-                Icon::new(icon)
-                    .size(metrics.icon_button() * 0.8)
-                    .text_color(cx.theme().primary),
-            )
-            .child(
-                div()
-                    .text_size(metrics.text_body())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().foreground)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(metrics.text_small())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(body),
-            );
-        row = row.child(
-            card.with_animation(
-                ("why-velo", index),
-                gpui::Animation::new(crate::motion::duration(std::time::Duration::from_millis(
-                    260 + index as u64 * 90,
-                )))
-                .with_easing(gpui::ease_out_quint()),
-                {
-                    let rise = crate::motion::travel(metrics.space_xl());
-                    move |el, t| el.relative().top(rise * (1.0 - t)).opacity(t)
-                },
-            ),
-        );
-    }
-    row
+        .gap(metrics.space_md())
+        .child(
+            Button::new("start-conversation")
+                .primary()
+                .icon(IconName::Plus)
+                .label(crate::tr!(StartNewConversation))
+                .accessibility_label(crate::tr!(StartNewConversation))
+                .tooltip(new_key)
+                .h(metrics.icon_button())
+                .rounded(metrics.radius_md())
+                .cursor_pointer()
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::app::forward::NewChat), cx)
+                }),
+        )
+        .child(
+            Button::new("start-commands")
+                .label(crate::tr!(ShowCommands))
+                .accessibility_label(crate::tr!(ShowCommands))
+                .tooltip(commands_key)
+                .h(metrics.icon_button())
+                .rounded(metrics.radius_md())
+                .cursor_pointer()
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(crate::app::command_palette::OpenCommandPalette),
+                        cx,
+                    )
+                }),
+        )
 }
 
 /// What replaces the composer while the app is read-only.
@@ -966,8 +1131,31 @@ fn render_posting_strip(
         PostingBlock::NotMember => crate::tr!(NoLongerAGroupMember),
         PostingBlock::ChannelFollower => crate::tr!(OnlyChannelAdminsCanPost),
     };
+    render_composer_notice("posting-blocked", line, metrics, cx)
+}
+
+/// What replaces the message box while posting permission is still unknown.
+///
+/// A neutral line rather than a block message: the answer may come back either
+/// way, and until it does the composer stays out of a chat where sending may be
+/// refused.
+fn render_posting_checking_strip(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
+    render_composer_notice(
+        "posting-checking",
+        crate::tr!(CheckingIfYouCanPostHere),
+        metrics,
+        cx,
+    )
+}
+
+fn render_composer_notice(
+    id: &'static str,
+    line: &'static str,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
     div()
-        .id("posting-blocked")
+        .id(id)
         .flex_shrink_0()
         .flex()
         .justify_center()
@@ -981,7 +1169,7 @@ fn render_posting_strip(
                 .text_size(metrics.text_small())
                 .text_color(cx.theme().muted_foreground)
                 .text_center()
-                .child(line),
+                .child(SharedString::from(line)),
         )
 }
 
@@ -1003,6 +1191,9 @@ fn render_return_banner(
         .px(metrics.space_xl())
         .py(metrics.space_md())
         .bg(cx.theme().primary.opacity(0.12))
+        .when(liquid_glass::clear(cx), |el| {
+            el.bg(crate::theme::material::panel(cx, cx.theme().sidebar))
+        })
         .border_b_1()
         .border_color(cx.theme().primary.opacity(0.35))
         .child(
@@ -1035,4 +1226,132 @@ fn render_return_banner(
                     entity.update(cx, |app, cx| app.return_to_call(cx));
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velo_core::{GroupRoster, PostingBlock};
+
+    fn roster(
+        jid: &str,
+        posting_known: bool,
+        posting_blocked: Option<PostingBlock>,
+    ) -> GroupRoster {
+        GroupRoster {
+            jid: jid.to_string(),
+            members: Vec::new(),
+            posting_blocked,
+            details: None,
+            posting_known,
+        }
+    }
+
+    #[test]
+    fn direct_chats_never_wait_on_a_roster() {
+        assert_eq!(
+            composer_access(Some("559900000001@s.whatsapp.net"), None),
+            ComposerAccess::Open
+        );
+        assert_eq!(
+            composer_access(
+                Some("559900000001@s.whatsapp.net"),
+                Some(&roster("559900000001@s.whatsapp.net", false, None)),
+            ),
+            ComposerAccess::Open
+        );
+    }
+
+    #[test]
+    fn a_group_without_a_confirmed_roster_keeps_the_composer_out() {
+        assert_eq!(
+            composer_access(Some("120363000000000001@g.us"), None),
+            ComposerAccess::Checking
+        );
+        assert_eq!(
+            composer_access(
+                Some("120363000000000001@g.us"),
+                Some(&roster("120363000000000001@g.us", false, None)),
+            ),
+            ComposerAccess::Checking
+        );
+    }
+
+    #[test]
+    fn a_confirmed_open_group_gets_the_composer_back() {
+        assert_eq!(
+            composer_access(
+                Some("120363000000000001@g.us"),
+                Some(&roster("120363000000000001@g.us", true, None)),
+            ),
+            ComposerAccess::Open
+        );
+    }
+
+    #[test]
+    fn an_admins_only_group_blocks_a_non_admin() {
+        assert_eq!(
+            composer_access(
+                Some("120363000000000001@g.us"),
+                Some(&roster(
+                    "120363000000000001@g.us",
+                    true,
+                    Some(PostingBlock::AdminsOnly),
+                )),
+            ),
+            ComposerAccess::Blocked(PostingBlock::AdminsOnly)
+        );
+    }
+
+    #[test]
+    fn a_former_member_is_blocked_even_before_the_roster_is_confirmed() {
+        assert_eq!(
+            composer_access(
+                Some("120363000000000001@g.us"),
+                Some(&roster(
+                    "120363000000000001@g.us",
+                    false,
+                    Some(PostingBlock::NotMember),
+                )),
+            ),
+            ComposerAccess::Blocked(PostingBlock::NotMember)
+        );
+    }
+
+    #[test]
+    fn a_followed_channel_keeps_the_composer_out_until_its_role_is_known() {
+        assert_eq!(
+            composer_access(Some("120363000000000002@newsletter"), None),
+            ComposerAccess::Checking
+        );
+        assert_eq!(
+            composer_access(
+                Some("120363000000000002@newsletter"),
+                Some(&roster("120363000000000002@newsletter", false, None)),
+            ),
+            ComposerAccess::Checking
+        );
+        assert_eq!(
+            composer_access(
+                Some("120363000000000002@newsletter"),
+                Some(&roster(
+                    "120363000000000002@newsletter",
+                    true,
+                    Some(PostingBlock::ChannelFollower),
+                )),
+            ),
+            ComposerAccess::Blocked(PostingBlock::ChannelFollower)
+        );
+    }
+
+    #[test]
+    fn a_channel_admin_gets_the_composer_back() {
+        assert_eq!(
+            composer_access(
+                Some("120363000000000002@newsletter"),
+                Some(&roster("120363000000000002@newsletter", true, None)),
+            ),
+            ComposerAccess::Open
+        );
+    }
 }

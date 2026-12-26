@@ -95,7 +95,7 @@ pub fn install(options: Options, progress: &dyn Fn(Step)) -> Result<(), String> 
         return Err("This copy of Velo Setup was built without Velo inside it.".into());
     }
     progress(Step::Stopping);
-    stop_velo();
+    stop_velo()?;
     // With nothing of 1.0 running to hold a file open: its data folder (the
     // sign-in and chats), downloads folder and registry values take Velo's
     // names now, so the new version starts signed in. What it did is not
@@ -121,7 +121,9 @@ pub fn install(options: Options, progress: &dyn Fn(Step)) -> Result<(), String> 
             return Err(format!("Could not write {}: {e}", entry.name));
         }
     }
-    if velo_is_running() {
+    // A new window could have started while the payload was unpacking.
+    let running = velo_is_running().inspect_err(|_| payload::discard(&dir, &names))?;
+    if running {
         payload::discard(&dir, &names);
         return Err("Velo is still running. Quit it from its tray icon and try again.".into());
     }
@@ -155,6 +157,7 @@ pub fn install(options: Options, progress: &dyn Fn(Step)) -> Result<(), String> 
     progress(Step::Registering);
     set_start_at_sign_in(options.start_at_sign_in, &dir.join(DAEMON_EXE))?;
     register_uninstaller(&dir, &entries)?;
+    register_whatsapp_handler(&dir);
     // Before the first toast: Settings lists Velo by name and logo, and the
     // first notification is not a blank square.
     let _ = velo_platform::windows_desktop::register_identity();
@@ -215,7 +218,7 @@ fn is_velo_data_folder(name: &str, holds_store: impl Fn() -> bool) -> bool {
 
 pub fn uninstall(remove_data: bool, progress: &dyn Fn(Step)) -> Result<(), String> {
     progress(Step::Stopping);
-    stop_velo();
+    stop_velo()?;
     progress(Step::Removing);
     let dir = install_dir();
     remove_link_into(&start_menu_link(), &dir);
@@ -230,6 +233,7 @@ pub fn uninstall(remove_data: bool, progress: &dyn Fn(Step)) -> Result<(), Strin
         let _ = key.remove_value(RUN_NAME);
     }
     let _ = CURRENT_USER.remove_tree(UNINSTALL_KEY);
+    unregister_whatsapp_handler();
     // Every file but the one running this; a short-lived helper takes the
     // directory, with this program in it, once this has exited.
     if let Ok(read) = std::fs::read_dir(&dir) {
@@ -281,18 +285,19 @@ pub fn uninstall(remove_data: bool, progress: &dyn Fn(Step)) -> Result<(), Strin
 }
 
 /// Start the installed window, detached from this process.
-pub fn launch() {
+pub fn launch() -> std::io::Result<()> {
     let window = install_dir().join(WINDOW_EXE);
-    let _ = std::process::Command::new(&window)
+    std::process::Command::new(&window)
         .current_dir(install_dir())
         .creation_flags(DETACHED_PROCESS)
-        .spawn();
+        .spawn()
+        .map(|_| ())
 }
 
 /// Ask a running Velo to stop, the way its own tray does, and close the
 /// window. Only if it does not answer is it ended outright: the store is
 /// SQLite in WAL mode, which survives that, but a clean stop is kinder.
-fn stop_velo() {
+fn stop_velo() -> Result<(), String> {
     use velo_wire::request::ClientRequest;
     if let Ok(mut client) = velo_ipc::IpcClient::connect() {
         let hello = ClientRequest::Hello {
@@ -314,32 +319,53 @@ fn stop_velo() {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    // 1.0's programs listen on a pipe of their old name, which the request
-    // above cannot reach; they are ended outright, once.
+    // Losing the pipe doesn't mean the window has finished exiting. Give
+    // it time to release the executable before falling back to taskkill.
+    if wait_for_exit()? {
+        return Ok(());
+    }
+    // An in-app update launches Setup as a child of velo.exe. Never use
+    // /T here: terminating the tree also terminates this installer.
+    // Include the 1.0 images that still listen on the old pipe.
     for image in [WINDOW_EXE, DAEMON_EXE, LEGACY_EXES[0], LEGACY_EXES[1]] {
         let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/IM", image])
+            .args(["/F", "/IM", image])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
-    std::thread::sleep(Duration::from_millis(400));
+    if wait_for_exit()? {
+        Ok(())
+    } else {
+        Err("Velo is still running. Quit it from its tray icon and try again.".into())
+    }
+}
+
+fn wait_for_exit() -> Result<bool, String> {
+    for _ in 0..8 {
+        if !velo_is_running()? {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(!velo_is_running()?)
 }
 
 /// Whether a Velo window or daemon is still running, from any copy: the swap
 /// must not start while one can hold a file or answer on the pipe.
-fn velo_is_running() -> bool {
+fn velo_is_running() -> Result<bool, String> {
     let names = [WINDOW_EXE, DAEMON_EXE, LEGACY_EXES[0], LEGACY_EXES[1]];
-    std::process::Command::new("tasklist")
+    let out = std::process::Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|out| {
-            let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            names
-                .iter()
-                .any(|name| listing.contains(&format!("\"{}\"", name.to_lowercase())))
-        })
-        .unwrap_or(false)
+        .map_err(|e| format!("Could not check whether Velo closed: {e}"))?;
+    if !out.status.success() {
+        return Err("Windows could not check whether Velo closed. Please try again.".into());
+    }
+    let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    Ok(names
+        .iter()
+        .any(|name| listing.contains(&format!("\"{name}\""))))
 }
 
 fn set_start_at_sign_in(enabled: bool, daemon: &Path) -> Result<(), String> {
@@ -386,6 +412,56 @@ fn register_uninstaller(dir: &Path, entries: &[payload::Entry]) -> Result<(), St
     let _ = key.set_u32("NoModify", 1);
     let _ = key.set_u32("NoRepair", 1);
     Ok(())
+}
+
+/// Velo's own ProgID for `whatsapp:` links. WhatsApp's registration
+/// under `Software\Classes\whatsapp` is never written: this only adds
+/// Velo as a choice beside it, in Default Apps and in the browser's
+/// protocol prompt, and changes nothing about which app is default.
+const WHATSAPP_PROGID: &str = "Velo.whatsapp";
+const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
+
+/// Register Velo for `whatsapp:` links, under its own ProgID and its
+/// own capabilities entry. Failures are silent: no link handler is a
+/// working install, a refused one is not its problem to report.
+fn register_whatsapp_handler(dir: &Path) {
+    let exe = dir.join(WINDOW_EXE);
+    let open = format!("\"{}\" \"%1\"", exe.display());
+    let classes = format!(r"Software\Classes\{WHATSAPP_PROGID}");
+    if let Ok(key) = CURRENT_USER.create(&classes) {
+        let _ = key.set_string("", "Velo WhatsApp Link");
+        let _ = key.set_string("URL Protocol", String::new());
+        let _ = key.set_string("Application Name", "Velo");
+        let _ = key.set_string("Application Icon", format!("{},0", exe.display()));
+    }
+    if let Ok(key) = CURRENT_USER.create(format!(r"{classes}\shell\open\command")) {
+        let _ = key.set_string("", open);
+    }
+    let capabilities = format!(r"Software\Velo\Capabilities");
+    if let Ok(key) = CURRENT_USER.create(&capabilities) {
+        let _ = key.set_string("ApplicationName", "Velo");
+        let _ = key.set_string("ApplicationDescription", "WhatsApp client");
+    }
+    if let Ok(key) = CURRENT_USER.create(format!(r"{capabilities}\UrlAssociations")) {
+        let _ = key.set_string("whatsapp", WHATSAPP_PROGID);
+    }
+    if let Ok(key) = CURRENT_USER.create(REGISTERED_APPS) {
+        let _ = key.set_string("Velo", capabilities);
+    }
+}
+
+/// Remove only what [`register_whatsapp_handler`] wrote, and only the
+/// RegisteredApplications value while it still points at Velo.
+fn unregister_whatsapp_handler() {
+    let _ = CURRENT_USER.remove_tree(format!(r"Software\Classes\{WHATSAPP_PROGID}"));
+    let _ = CURRENT_USER.remove_tree(r"Software\Velo\Capabilities");
+    if let Ok(key) = CURRENT_USER.create(REGISTERED_APPS)
+        && key
+            .get_string("Velo")
+            .is_ok_and(|value| value.contains(r"Software\Velo\Capabilities"))
+    {
+        let _ = key.remove_value("Velo");
+    }
 }
 
 fn start_menu_link() -> PathBuf {
@@ -485,7 +561,7 @@ fn shortcut(link: &Path, target: &Path) -> Result<(), String> {
                 .map_err(fail)?;
         }
         link_object
-            .SetDescription(&HSTRING::from("Velo — WhatsApp for Windows"))
+            .SetDescription(&HSTRING::from("Velo: WhatsApp for Windows"))
             .map_err(fail)?;
         link_object
             .SetIconLocation(&HSTRING::from(target.as_os_str()), 0)

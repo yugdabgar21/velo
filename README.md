@@ -5,9 +5,9 @@
 <h1 align="center">Velo</h1>
 
 <p align="center">
-  <b>WhatsApp, at home on your desktop.</b><br>
-  A fast, native client for Windows, Linux and Mac, written in Rust and drawn on your GPU.<br>
-  No browser inside. No gigabyte of RAM. Just your chats, instantly.
+  <b>WhatsApp for your desktop, built with Rust and GPUI.</b><br>
+  An unofficial native client for Windows, Linux and Apple Silicon Macs.<br>
+  <a href="#install">Install</a> · <a href="#whats-new-in-172">What’s new</a> · <a href="#everything-velo-does">Features</a> · <a href="docs/building.md">Build from source</a>
 </p>
 
 <p align="center">
@@ -20,13 +20,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ruchin-Audichya/velo/releases/latest/download/Velo-Setup-1.5.2-x64.exe"><b>⬇ Windows</b></a>
+  <a href="https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/Velo-Setup-1.7.2-x64.exe"><b>⬇ Windows</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Ruchin-Audichya/velo/releases/latest/download/velo_1.5.2_amd64.deb"><b>⬇ Ubuntu / Debian</b></a>
+  <a href="https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/velo_1.7.2_amd64.deb"><b>⬇ Ubuntu / Debian</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Ruchin-Audichya/velo/releases/latest/download/velo-1.5.2-1.x86_64.rpm"><b>⬇ Fedora</b></a>
+  <a href="https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/velo-1.7.2-1.x86_64.rpm"><b>⬇ Fedora</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Ruchin-Audichya/velo/releases/latest/download/Velo-1.5.2-macos-arm64.dmg"><b>⬇ Mac (Apple Silicon)</b></a>
+  <a href="https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/Velo-1.7.2-macos-arm64.dmg"><b>⬇ Mac (Apple Silicon)</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ruchin-Audichya/velo/releases/latest">All downloads</a>
   <br><sub>Free and open source · Windows 10 &amp; 11 · Ubuntu 22.04+, Debian 12+, Fedora · macOS 12+ on Apple Silicon</sub>
@@ -34,7 +34,24 @@
 
 ---
 
-## ✨ New in 1.5: the biggest Velo yet
+## What's new in 1.7.2
+
+**Calls that hear you, and Arabic that reads right.** A brief audio glitch could switch your microphone off for the rest of a call. That's fixed, and the call screen is new.
+
+| | What you get |
+| --- | --- |
+| **New call screen** | Camera, microphone, speaker and end call in one row, in voice and video calls. |
+| **Choose your devices** | Pick a microphone and speaker while it rings or mid-call, and test the speaker from the same menu. |
+| **Know you're heard** | Live bars show what your microphone picks up. If it stays silent, Velo says so and offers another one. |
+| **Right-to-left text** | Arabic, Hebrew, Urdu and Persian read in the right order, with numbers, links and English mixed in. |
+| **Group mentions** | Type **@** to mention someone, or **@all** for everyone. |
+| **Invite links** | Open group and channel invite links in Velo. |
+
+**Already using Velo?** Windows and Linux offer the update inside the app, and you choose when to install it. On a Mac, replace Velo in Applications using the new disk image. You stay signed in, and **What's new** is always in Advanced settings.
+
+[Release notes and downloads](https://github.com/Ruchin-Audichya/velo/releases/tag/v1.7.2) · [Full changelog](CHANGELOG.md)
+
+## Highlights
 
 <table>
 <tr>
@@ -50,7 +67,7 @@ A searchable dashboard of experiments you switch on yourself: **hide online**, *
 
 <img src="assets/readme/theme.svg" width="36" align="left" alt="">
 
-**24 themes and a command palette**<br>
+**29 themes and a command palette**<br>
 A live-preview gallery with Velo Original, AMOLED Black, Dracula, Catppuccin, Nord, Gruvbox, Rosé Pine, GitHub, Solarized and more, every one checked for readable contrast. **Ctrl+Shift+P** jumps to any chat, setting, theme or mode.
 
 </td>
@@ -91,10 +108,10 @@ Velo is a **real desktop app**. It links to your phone exactly like WhatsApp Web
 | Memory when idle | ~1,053 MB across 8 processes | **~136 MB across 2 processes** |
 | Opens in | not measured | **~0.2 s** |
 | Download | Microsoft Store only | **~35 MB, no admin needed** |
-| Linux | no app | **.deb, .rpm and portable** |
+| Linux | no app | **.deb, .rpm, Arch and portable** |
 | Hindi interface | yes | **yes** |
 | Hide online, freeze last seen, view deleted messages | no | **yes, in Velo Labs** |
-| 24 themes and a command palette | no | **yes** |
+| 29 themes and a command palette | no | **yes** |
 | Schedule messages | no | **yes** |
 | Photo preview before downloading | no | **yes** |
 
@@ -163,7 +180,7 @@ Ask a question with up to 12 options, single or multiple choice, and vote on pol
 <img src="assets/readme/call.svg" width="36" align="left" alt="">
 
 **Voice and video calls**<br>
-Ring with clean, original ringtones, answer with round Accept and Decline buttons, and pick one-click HD camera presets. Calls are in beta, so please report what you find.
+Ring with clean, original ringtones, answer with round Accept and Decline buttons, switch microphone and speaker mid-call, and pick one-click HD camera presets. Calls are in beta, so please report what you find.
 
 </td>
 <td valign="top">
@@ -199,7 +216,7 @@ Native notifications with the Velo logo (click one to open the chat), an unread 
 <img src="assets/readme/theme.svg" width="36" align="left" alt="">
 
 **Make it yours**<br>
-24 themes with live previews, your own accent colour, 16 chat wallpapers, adjustable text size, a compact or expanded sidebar (Ctrl+B), and animations from Off to Expressive.
+29 themes with live previews, your own accent colour, 18 chat wallpapers, adjustable text size, a compact or expanded sidebar (Ctrl+B), and animations from Off to Expressive.
 
 </td>
 <td valign="top">
@@ -271,39 +288,64 @@ Record and play on whatever microphone and speakers actually work, your choice i
 
 ### Windows
 
-1. Download **[Velo-Setup-1.5.2-x64.exe](https://github.com/Ruchin-Audichya/velo/releases/latest/download/Velo-Setup-1.5.2-x64.exe)** and run it. It installs just for you, with no administrator prompt.
+1. Download **[Velo-Setup-1.7.2-x64.exe](https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/Velo-Setup-1.7.2-x64.exe)** and run it. It installs just for you, with no administrator prompt.
 2. Open Velo, then on your phone go to **WhatsApp → Settings → Linked devices → Link a device** and scan the QR code.
 
 That's it: your chats appear and you're in. Prefer no installer? Use the **portable zip** from the [release page](https://github.com/Ruchin-Audichya/velo/releases/latest) and run `velo.exe`.
+
+Or install and update with **[Scoop](https://github.com/Ruchin-Audichya/scoop-velo)**:
+
+```powershell
+scoop bucket add velo https://github.com/Ruchin-Audichya/scoop-velo
+scoop install velo
+```
 
 > **About the Windows warning.** Velo isn't code-signed yet (certificates cost money, and Velo is free), so SmartScreen may show a notice the first time, and PCs with **Smart App Control** turned on won't run it. Every release lists SHA-256 checksums so you can verify your download.
 
 ### Linux
 
-Tested on **Ubuntu 22.04 and 24.04, Debian 12 and Fedora**, with in-app updates, notification sounds, ringing calls and start at sign-in. A few Windows-only extras (the notification self-check) are listed in [docs/capabilities.md](docs/capabilities.md).
+Tested on **Ubuntu 22.04 and 24.04, Debian 12, Fedora and Arch Linux**, with in-app updates, notification sounds, ringing calls and start at sign-in. Arch Linux packaging (`.pkg.tar.zst` and `PKGBUILD`) and in-app `pacman` updates were verified on `archlinux:latest` in CI (run `50640718156`); release `.pkg.tar.zst` assets ship starting after `1.7.0`. A few Windows-only extras (the notification self-check) are listed in [docs/capabilities.md](docs/capabilities.md).
 
 ```bash
 # Ubuntu, Debian, Linux Mint, Pop!_OS
-wget https://github.com/Ruchin-Audichya/velo/releases/latest/download/velo_1.5.2_amd64.deb
-sudo apt install ./velo_1.5.2_amd64.deb
+wget https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/velo_1.7.2_amd64.deb
+sudo apt install ./velo_1.7.2_amd64.deb
 ```
 
 ```bash
 # Fedora
-sudo dnf install https://github.com/Ruchin-Audichya/velo/releases/latest/download/velo-1.5.2-1.x86_64.rpm
+sudo dnf install https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/velo-1.7.2-1.x86_64.rpm
 ```
 
-Then open **Velo** from your app menu and scan the QR code. On another distribution, extract `velo-1.5.2-linux-x86_64.tar.gz` and run `./velo` (`./install-desktop.sh` adds it to your menu).
+```bash
+# Arch Linux, as an ordinary user with sudo access
+sudo pacman -S --needed base-devel git
+git clone https://github.com/Ruchin-Audichya/velo.git
+cd velo
+cd packaging/linux/arch && makepkg -si
+# Or install the release package:
+# sudo pacman -U velo-1.7.2-1-x86_64.pkg.tar.zst
+# Remove the application, keeping your profile
+# sudo pacman -R velo
+```
+
+Then open **Velo** from your app menu and scan the QR code. On another distribution, extract `velo-1.7.2-linux-x86_64.tar.gz` and run `./velo` (`./install-desktop.sh` adds it to your menu).
 
 ### Mac (Apple Silicon)
 
-Download **[Velo-1.5.2-macos-arm64.dmg](https://github.com/Ruchin-Audichya/velo/releases/latest/download/Velo-1.5.2-macos-arm64.dmg)**, open it and drag **Velo** to Applications. It's built natively for M1 and later, with no Rosetta.
+Download **[Velo-1.7.2-macos-arm64.dmg](https://github.com/Ruchin-Audichya/velo/releases/download/v1.7.2/Velo-1.7.2-macos-arm64.dmg)**, open it and drag **Velo** to Applications. It's built natively for M1 and later, with no Rosetta.
 
-> Velo isn't notarised by Apple yet, so the first time, **right-click Velo → Open** and confirm. After that it opens normally.
+Or install and upgrade with **[Homebrew](https://github.com/Ruchin-Audichya/homebrew-velo)**:
+
+```bash
+brew install --cask Ruchin-Audichya/velo/velo
+```
+
+> Velo isn't notarised by Apple yet, so macOS may block it the first time. Open **System Settings → Privacy & Security**, choose **Open Anyway** and confirm. After that it opens normally.
 
 ### Updating and removing
 
-Velo tells you when an update is out: click **Update** in the sidebar. To remove it, use *Settings → Apps* on Windows, or `sudo apt remove velo` / `sudo dnf remove velo` on Linux. Your chats are kept on your computer (`%LOCALAPPDATA%\velo` or `~/.local/share/velo`) until you delete that folder.
+Velo tells you when an update is out: click **Update** in the sidebar. To remove it, use *Settings → Apps* on Windows, or `sudo apt remove velo` / `sudo dnf remove velo` / `sudo pacman -R velo` on Linux. Your chats are kept on your computer (`%LOCALAPPDATA%\velo` or `~/.local/share/velo`) until you delete that folder.
 
 What changed in each version is in the **[release notes](https://github.com/Ruchin-Audichya/velo/releases)**.
 
@@ -392,11 +434,23 @@ The full guide, with the house rules that keep the code tidy, is in **[CONTRIBUT
 <table>
   <tr>
     <td><a href="https://github.com/yugdabgar21"><img src="https://avatars.githubusercontent.com/u/170228956?v=4&amp;s=112" width="56" height="56" alt="GitHub profile photo of Yug Dabgar"></a></td>
-    <td><strong><a href="https://github.com/yugdabgar21">Yug Dabgar</a></strong> contributed Escape-key conversation navigation and window size, position, and maximized-state persistence. <a href="https://github.com/Ruchin-Audichya/velo/pull/10">PR #10</a> · <a href="https://github.com/Ruchin-Audichya/velo/pull/11">PR #11</a></td>
+    <td><strong><a href="https://github.com/yugdabgar21">Yug Dabgar</a></strong> contributed clearer message ticks in every theme, group mentions with @all, invite links, Escape-key conversation navigation and window size, position, and maximized-state persistence. <a href="https://github.com/Ruchin-Audichya/velo/pull/10">PR #10</a> · <a href="https://github.com/Ruchin-Audichya/velo/pull/11">PR #11</a> · <a href="https://github.com/Ruchin-Audichya/velo/pull/22">PR #22</a> · <a href="https://github.com/Ruchin-Audichya/velo/pull/29">PR #29</a> · <a href="https://github.com/Ruchin-Audichya/velo/pull/35">PR #35</a></td>
   </tr>
   <tr>
     <td><a href="https://github.com/onecboyina"><img src="https://avatars.githubusercontent.com/u/93427316?v=4&amp;s=112" width="56" height="56" alt="GitHub profile photo of @onecboyina"></a></td>
     <td><strong><a href="https://github.com/onecboyina">@onecboyina</a></strong> reported Ubuntu notification and tray issues and suggested message pinning and tray shortcuts.</td>
+  </tr>
+  <tr>
+    <td><a href="https://github.com/ok-rupesh"><img src="https://avatars.githubusercontent.com/u/121383558?v=4&amp;s=112" width="56" height="56" alt="GitHub profile photo of Rupesh (@ok-rupesh)"></a></td>
+    <td><strong><a href="https://github.com/ok-rupesh">Rupesh (@ok-rupesh)</a></strong> contributed Arch Linux <code>.pkg.tar.zst</code> packaging, <code>PKGBUILD</code>, in-app <code>pacman</code> updates, and CI verification. <a href="https://github.com/Ruchin-Audichya/velo/pull/23">PR #23</a></td>
+  </tr>
+  <tr>
+    <td><a href="https://github.com/Zureor"><img src="https://github.com/Zureor.png?size=112" width="56" height="56" alt="GitHub profile photo of @Zureor"></a></td>
+    <td><strong><a href="https://github.com/Zureor">@Zureor</a></strong> contributed system light and dark matching, with a theme for each. <a href="https://github.com/Ruchin-Audichya/velo/pull/30">PR #30</a></td>
+  </tr>
+  <tr>
+    <td><a href="https://github.com/SVz"><img src="https://github.com/SVz.png?size=112" width="56" height="56" alt="GitHub profile photo of @SVz"></a></td>
+    <td><strong><a href="https://github.com/SVz">@SVz</a></strong> found and fixed the macOS menu-bar clicks. <a href="https://github.com/Ruchin-Audichya/velo/issues/27">Issue #27</a></td>
   </tr>
 </table>
 

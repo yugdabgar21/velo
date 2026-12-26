@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use super::Chat;
 use super::message::ChatMessage;
+use super::{Chat, outranks_label};
 use crate::message_status::MessageStatus;
 
 impl Chat {
@@ -134,6 +134,10 @@ impl Chat {
             self.pinned_messages = hydrated.pinned_messages;
             self.muted_until = hydrated.muted_until;
             self.archived = hydrated.archived;
+            // Who the account muted on the status screen. The store is the
+            // only source, and a mute set on the phone arrives as one of
+            // these loads.
+            self.status_muted_authors = hydrated.status_muted_authors;
         }
         if hydrated.last_message_time >= self.last_message_time {
             // What an absent preview means depends on whether the load
@@ -276,7 +280,12 @@ impl Chat {
             {
                 message.edited |= existing.edited;
             }
-            if message.sender_name.is_none() {
+            if let Some(known) = existing.sender_name.as_deref()
+                && message
+                    .sender_name
+                    .as_deref()
+                    .is_none_or(|label| !outranks_label(label, Some(known)))
+            {
                 message.sender_name = existing.sender_name.clone();
             }
             unchanged = existing == message;

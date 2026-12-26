@@ -36,6 +36,8 @@ mod history;
 mod lanes;
 mod shared_history;
 
+mod document_upload;
+mod measured_download;
 /// What a message's media is, for both the roads it arrives on.
 mod media;
 mod played;
@@ -58,7 +60,7 @@ mod tests;
 #[cfg(all(test, target_family = "wasm"))]
 mod browser_tests;
 
-use calls::CallRegistry;
+use calls::{CallRegistry, RING_LIMIT};
 use convert::{account_event, poll_of, quote_context};
 use durability::ChatStoreDurabilityHook;
 use lanes::EventLanes;
@@ -84,7 +86,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use log::{debug, error, info, warn};
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use velo_chat_store::ChatStore;
 use whatsapp_rust::PresencePolicy;
@@ -166,6 +168,19 @@ use crate::store::StoreRegistry;
 struct InterestedEventHandler {
     inner: Arc<ChannelEventHandler>,
     interest: EventInterest,
+    /// Admit raw nodes carrying syncd patches, not just call accepts. Off
+    /// for the control lane, whose bounded mailbox call events depend on;
+    /// the muted-status removal reader has its own lane for them.
+    admit_sync_nodes: bool,
+    /// Set while this session's own muted-status replay is in flight. The
+    /// replay response carries historical removals that must not be read as
+    /// live unmutes or nudge another replay.
+    pause_sync_nodes: Option<Arc<AtomicBool>>,
+}
+
+fn channel_operation(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("newsletter") || name.contains("channel")
 }
 
 impl EventHandler for InterestedEventHandler {
@@ -181,10 +196,29 @@ impl EventHandler for InterestedEventHandler {
         {
             return;
         }
-        if let Event::RawNode(node) = &*event
-            && (node.get().tag != "call" || node.get().get_optional_child("accept").is_none())
-        {
-            return;
+        // Keep unrelated GraphQL and app-state traffic out of the bounded
+        // control mailbox. Membership hints never authorize a local delete.
+        match &*event {
+            Event::MexNotification(update) if !channel_operation(&update.op_name) => return,
+            Event::MuteUpdate(update) if !update.jid.is_newsletter() => return,
+            _ => {}
+        }
+        if let Event::RawNode(node) = &*event {
+            let node = node.get();
+            let is_channel = !self.admit_sync_nodes
+                && node.tag == "notification"
+                && node.attrs().optional_string("type").as_deref() == Some("newsletter")
+                && node.get_optional_child("live_updates").is_none();
+            let is_call_accept = node.tag == "call" && node.get_optional_child("accept").is_some();
+            let is_sync = self.admit_sync_nodes
+                && !self
+                    .pause_sync_nodes
+                    .as_ref()
+                    .is_some_and(|paused| paused.load(Ordering::Acquire))
+                && (node.tag == "sync" || node.get_optional_child("sync").is_some());
+            if !is_call_accept && !is_sync && !is_channel {
+                return;
+            }
         }
         self.inner.handle_event(event);
     }
@@ -208,6 +242,8 @@ fn interested_channel(
         Arc::new(InterestedEventHandler {
             inner: inner.clone(),
             interest,
+            admit_sync_nodes: false,
+            pause_sync_nodes: None,
         }),
         receiver,
         inner,
@@ -227,6 +263,33 @@ fn interested_unbounded_channel(
         Arc::new(InterestedEventHandler {
             inner: inner.clone(),
             interest,
+            admit_sync_nodes: false,
+            pause_sync_nodes: None,
+        }),
+        receiver,
+        inner,
+    )
+}
+
+/// The syncd lane: raw nodes carrying app-state patches, unbounded so a
+/// burst of patch responses at startup cannot drop one the way the bounded
+/// control mailbox would. Its only consumer today is the muted-status
+/// removal reader; the nodes are admitted by shape, not by kind alone.
+fn interested_syncd_channel(
+    pause_sync_nodes: Arc<AtomicBool>,
+) -> (
+    Arc<InterestedEventHandler>,
+    async_channel::Receiver<Arc<Event>>,
+    Arc<ChannelEventHandler>,
+) {
+    let (inner, receiver) = ChannelEventHandler::new();
+    let interest = EventInterest::of(&[EventKind::RawNode]);
+    (
+        Arc::new(InterestedEventHandler {
+            inner: inner.clone(),
+            interest,
+            admit_sync_nodes: true,
+            pause_sync_nodes: Some(pause_sync_nodes),
         }),
         receiver,
         inner,
@@ -245,6 +308,8 @@ const CONTROL_EVENT_KINDS: &[EventKind] = &[
     EventKind::SelfPushNameUpdated,
     EventKind::IncomingCall,
     EventKind::RawNode,
+    EventKind::MexNotification,
+    EventKind::MuteUpdate,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
     EventKind::GroupUpdate,
@@ -1397,11 +1462,48 @@ impl WhatsAppClient {
         // session before it began. This one is never sent on and never read —
         // holding it until `run_client` returns is the whole of its job.
         let (_session_over, stopping) = tokio::sync::watch::channel(());
+        // One nudge per burst, not one replay: the raw-removal lane signals
+        // this when it sees a change it cannot attribute, and the sync task
+        // coalesces whatever arrived while its last replay was running.
+        let status_mute_nudge = Arc::new(tokio::sync::Notify::new());
+        let status_mute_replay = Arc::new(AtomicBool::new(false));
 
         let _call_advertisements = bot.client().acquire_raw_node_forwarding();
         bot.client().subscribe_handler(control_events).detach();
         bot.client().subscribe_handler(data_events).detach();
         bot.client().subscribe_handler(identity_events).detach();
+        // Syncd patches ride the raw-node lane: every app-state response the
+        // library fetches is also a raw node, and the removals in it are the
+        // only place an unmute exists (see `handle_status_mute_removals`).
+        // Their own lane, so the bounded control mailbox never carries them.
+        let (syncd_events, syncd_incoming, _syncd_stats) =
+            interested_syncd_channel(status_mute_replay.clone());
+        bot.client().subscribe_handler(syncd_events).detach();
+        {
+            let chat_store = chat_store.clone();
+            let status_mute_nudge = status_mute_nudge.clone();
+            let mut stopping = stopping.clone();
+            crate::exec::spawn_owned(async move {
+                loop {
+                    tokio::select! {
+                        event = syncd_incoming.recv() => match event {
+                            Ok(event) => {
+                                if let Event::RawNode(node) = &*event {
+                                    Self::handle_status_mute_removals(
+                                        node,
+                                        &chat_store,
+                                        &status_mute_nudge,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(_) => return,
+                        },
+                        _ = stopping.changed() => return,
+                    }
+                }
+            });
+        }
         Self::spawn_contact_identity_learner(
             bot.client(),
             identity_incoming,
@@ -1576,9 +1678,18 @@ impl WhatsAppClient {
         // behind a local read would delay every HistoryLoaded behind the
         // network. Connected asks for a full pass; live traffic asks per
         // sighted special chat; receipts and acks ask for nothing.
+        Self::spawn_status_mute_sync(
+            bot.client(),
+            chat_store.clone(),
+            status_mute_nudge,
+            status_mute_replay,
+            stopping.clone(),
+        );
+
         Self::spawn_chat_name_resolver(
             bot.client(),
             chat_store.clone(),
+            ui_tx.clone(),
             resolve_chat_names,
             stopping,
         );
@@ -1748,8 +1859,22 @@ impl WhatsAppClient {
         match &*event {
             // The dispatch boundary already retired calls and published this
             // before any older call lane can resume its asynchronous work.
-            Event::Disconnected(_) => {}
+            Event::Disconnected(_) => {
+                if let Some(resolve) = resolve_chat_names {
+                    resolve.disconnected();
+                }
+            }
+            Event::RawNode(node) if node.get().tag == "notification" => {
+                if let Some(resolve) = &resolve_chat_names {
+                    resolve.request_channels();
+                }
+            }
             Event::RawNode(node) => calls.accept_advertisement(node).await,
+            Event::MexNotification(_) | Event::MuteUpdate(_) => {
+                if let Some(resolve) = &resolve_chat_names {
+                    resolve.request_channels();
+                }
+            }
             Event::PairingQrCode(qr) => {
                 info!("QR code received");
                 let _ = ui_tx.send(UiEvent::QrCode {
@@ -1817,6 +1942,9 @@ impl WhatsAppClient {
                 let _ = ui_tx.send(account_event(&client));
             }
             Event::LoggedOut(logged_out) => {
+                if let Some(resolve) = resolve_chat_names {
+                    resolve.disconnected();
+                }
                 info!("Logged out from WhatsApp: {:?}", logged_out.reason);
                 // Not a Disconnected: reconnecting reuses the credentials the
                 // server just rejected, which is the 401 loop.
@@ -1858,6 +1986,9 @@ impl WhatsAppClient {
                 // row under the same JID, so force that address through a
                 // fresh metadata lookup rather than trusting the old answer.
                 if let Some(resolve) = &resolve_chat_names {
+                    if update.jid.is_newsletter() {
+                        resolve.request_channels();
+                    }
                     resolve.request_forced([update.jid.to_non_ad_string()]);
                 }
             }
@@ -1896,7 +2027,26 @@ impl WhatsAppClient {
                         *is_video,
                         &offer,
                     );
-                    calls.publish_offer(&offer, ui_call, epoch, &ui_tx);
+                    if calls.publish_offer(&offer, ui_call, epoch, &ui_tx) {
+                        let (calls, call_id) = (calls.clone(), call_id.clone());
+                        crate::exec::spawn(async move {
+                            crate::exec::sleep(RING_LIMIT).await;
+                            if calls.expire_ring(&call_id, &offer) {
+                                info!("Call {call_id} rang out");
+                                if calls.announce_ending(&call_id) {
+                                    let _ = ui_tx.send(UiEvent::CallEnded(call_id));
+                                }
+                            }
+                        });
+                    }
+                }
+                CallAction::GroupUpdate { update } if calls.ring_abandoned(update) => {
+                    info!("Call {} emptied while ringing", update.call_id);
+                    calls.ended_remotely(&update.call_id);
+                    // See the terminate arm.
+                    if calls.announce_ending(&update.call_id) {
+                        let _ = ui_tx.send(UiEvent::CallEnded(update.call_id.clone()));
+                    }
                 }
                 CallAction::Accept { call_id, .. } => {
                     info!("Call {} accepted by peer", call_id);
@@ -2066,6 +2216,49 @@ impl WhatsAppClient {
                 });
             }
             Event::Receipt(receipt) => {
+                // A status read made on another of our devices, which in
+                // practice means the phone. The server fans our own receipts
+                // out to every linked device, so this is the other half of
+                // status seen state: the same fact a local view records,
+                // arriving from outside. It is a view, not news about a
+                // message, so it goes to the store and stops here — the path
+                // below advances outgoing rows, and the broadcast has none.
+                if receipt.source.chat.is_status_broadcast()
+                    && receipt.source.is_from_me
+                    && matches!(
+                        &receipt.r#type,
+                        ReceiptType::Read
+                            | ReceiptType::ReadSelf
+                            | ReceiptType::Played
+                            | ReceiptType::PlayedSelf
+                    )
+                {
+                    let Some(store) = names.chat_store() else {
+                        return;
+                    };
+                    let Ok(broadcast) = velo_core::STATUS_BROADCAST_JID.parse::<Jid>() else {
+                        warn!("the status broadcast address does not parse");
+                        return;
+                    };
+                    let ids: Vec<String> = receipt
+                        .message_ids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    match store.mark_status_watched(&broadcast, ids) {
+                        // The write invalidates the broadcast, so the reload
+                        // that follows carries the view to every window. No
+                        // receipt goes back out: another device already sent
+                        // it, and this one never drew the update.
+                        Ok(()) => {
+                            if let Err(e) = store.flush().await {
+                                warn!("could not record a status seen on another device: {e}");
+                            }
+                        }
+                        Err(e) => warn!("could not record a status seen on another device: {e}"),
+                    }
+                    return;
+                }
                 // Delivered used to be dropped here, which is why the
                 // second tick never appeared: only Read and Played reached
                 // the UI, so a message went from one tick straight to blue.
@@ -2139,7 +2332,7 @@ impl WhatsAppClient {
                 // line sits directly under this person's bubbles, and a name
                 // picked by a different rule is the same person twice.
                 let sender_name = match composing {
-                    Some(_) => names.known(&client, &sender, None).await,
+                    Some(_) => names.labelled(&client, &sender, None).await,
                     // Nobody draws the name of someone who stopped.
                     None => None,
                 };
@@ -2176,6 +2369,29 @@ impl WhatsAppClient {
             // would notice become a row; the rest is bookkeeping, and a line
             // for each would bury the conversation.
             Event::GroupUpdate(update) => {
+                if let Some(joined) =
+                    groups::own_membership_change(&update.action, &history::own_jids(&client))
+                {
+                    if let Some(signal) = &resolve_chat_names {
+                        signal.group_changed(&update.group_jid, joined);
+                    }
+                    if joined
+                        && let (Some(store), Some(signal)) =
+                            (names.chat_store(), resolve_chat_names.as_ref())
+                    {
+                        groups::materialize_group(
+                            store,
+                            signal,
+                            &update.group_jid,
+                            update.timestamp.timestamp_millis(),
+                        )
+                        .await;
+                    }
+                    let _ = ui_tx.send(UiEvent::GroupMembershipChanged {
+                        jid: update.group_jid.to_string(),
+                        joined,
+                    });
+                }
                 if let Some(mut event) = velo_core::GroupMembership::from_update(update) {
                     // Identified notices come from the committed store, including
                     // their first live projection. Anonymous notices have no safe
@@ -2238,7 +2454,7 @@ impl WhatsAppClient {
                     // Resolved, or the same last resort every other surface
                     // falls back to: a notice naming somebody by the digits of
                     // a LID reads as a phone number that is not one.
-                    if let Some(name) = names.known(&client, &jid, None).await {
+                    if let Some(name) = names.labelled(&client, &jid, None).await {
                         named.insert(key, name);
                     }
                 }
@@ -2467,6 +2683,12 @@ impl WhatsAppClient {
         // ever appear: an unreadable mapping falls back to the address the
         // message arrived under — which is the chat it would have been filed
         // in before any of this existed — rather than dropping it.
+        // The library learned this pair from the envelope before dispatching,
+        // and says so to nobody.
+        if info.source.sender_alt.is_some() {
+            names.forget_miss(&info.source.sender);
+        }
+
         let chat_jid = match names.chat_key(client, &info.source.chat).await {
             Some(key) => key,
             None => {
@@ -2502,7 +2724,7 @@ impl WhatsAppClient {
             None
         } else {
             names
-                .known(
+                .labelled(
                     client,
                     &info.source.sender,
                     Some(info.push_name.as_str()).filter(|name| !name.is_empty()),
@@ -2674,6 +2896,7 @@ impl WhatsAppClient {
         content: &str,
         local_id: String,
         quoted: Option<velo_core::QuotedMessage>,
+        mentions: velo_core::OutgoingMentions,
     ) -> Task<()> {
         let session = self.session.clone();
         let ui_sender = self.ui_sender.clone();
@@ -2702,26 +2925,21 @@ impl WhatsAppClient {
                 // A reply is the same send with a quote attached, which the
                 // wire carries as an extended text message: a bare
                 // `conversation` has nowhere to put the context.
-                let message = match &quoted {
-                    Some(quoted) => {
-                        let mut constructed: wa::Message = Default::default();
-                        constructed.extended_text_message =
-                            whatsapp_rust::buffa::MessageField::some({
-                                let mut constructed: wa::message::ExtendedTextMessage =
-                                    Default::default();
-                                constructed.text = Some(content.clone());
-                                constructed.context_info =
-                                    whatsapp_rust::buffa::MessageField::some(quote_context(quoted));
-                                constructed
-                            });
-                        constructed
+                let mut message = wa::Message::default();
+                if quoted.is_some() || !mentions.is_empty() {
+                    let mut context = quoted.as_ref().map(quote_context).unwrap_or_default();
+                    context.mentioned_jid = mentions.members;
+                    if mentions.everyone {
+                        context.non_jid_mentions = Some(1);
                     }
-                    None => {
-                        let mut constructed: wa::Message = Default::default();
-                        constructed.conversation = Some(content.clone());
-                        constructed
-                    }
-                };
+                    let mut extended = wa::message::ExtendedTextMessage::default();
+                    extended.text = Some(content.clone());
+                    extended.context_info = whatsapp_rust::buffa::MessageField::some(context);
+                    message.extended_text_message =
+                        whatsapp_rust::buffa::MessageField::some(extended);
+                } else {
+                    message.conversation = Some(content.clone());
+                }
 
                 // Record BEFORE sending: the server ack event fires during
                 // send_message, so a row recorded after it would stay
@@ -2773,6 +2991,16 @@ impl WhatsAppClient {
         &self,
         downloadable: DownloadableMedia,
     ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>> {
+        self.download_observed(downloadable, None)
+    }
+
+    /// Reports plaintext written, never unauthenticated media. Network
+    /// retries start a new attempt, even if they deliver fewer bytes.
+    pub fn download_observed(
+        &self,
+        downloadable: DownloadableMedia,
+        progress: Option<Box<dyn Fn(u32, u64) + Send>>,
+    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let session = self.session.clone();
 
@@ -2788,21 +3016,30 @@ impl WhatsAppClient {
                     "Downloading media: {} bytes expected",
                     downloadable.file_length
                 );
-                match client
-                    .download(
-                        &downloadable,
-                        if downloadable.is_channel_preview_candidate() {
-                            crate::net::channel_image_limits(if downloadable.is_thumbnail {
-                                DownloadableMedia::CHANNEL_THUMBNAIL_BYTES
-                            } else {
-                                DownloadableMedia::CHANNEL_PREVIEW_BYTES
-                            })
-                        } else {
-                            whatsapp_rust::download::DownloadLimits::default()
-                        },
-                    )
-                    .await
+                let limits = if downloadable.is_channel_preview_candidate() {
+                    crate::net::channel_image_limits(if downloadable.is_thumbnail {
+                        DownloadableMedia::CHANNEL_THUMBNAIL_BYTES
+                    } else {
+                        DownloadableMedia::CHANNEL_PREVIEW_BYTES
+                    })
+                } else {
+                    whatsapp_rust::download::DownloadLimits::default()
+                };
+                // A buffered adapter already owns the full ciphertext. Keep
+                // its in-place path rather than copying the entire payload
+                // for a single, uninformative progress sample at completion.
+                let result = if let Some(report) =
+                    progress.filter(|_| client.http_client().supports_streaming())
                 {
+                    let sink = measured_download::Sink::new(downloadable.file_length, report);
+                    client
+                        .download_to_writer(&downloadable, sink, limits)
+                        .await
+                        .map(measured_download::Sink::finish)
+                } else {
+                    client.download(&downloadable, limits).await
+                };
+                match result {
                     Ok(data) => {
                         info!("Media downloaded successfully: {} bytes", data.len());
                         let _ = tx.send(Ok(data));
@@ -2965,6 +3202,7 @@ impl WhatsAppClient {
         &self,
         jid_str: &str,
         file: OutgoingFile,
+        document: Option<std::fs::File>,
         local_id: String,
         quoted: Option<velo_core::QuotedMessage>,
         mut cancelled: tokio::sync::oneshot::Receiver<()>,
@@ -3054,17 +3292,45 @@ impl WhatsAppClient {
             // The upload only creates an encrypted media object. Dropping its
             // future here prevents the subsequent chat send, even if bytes
             // have already reached the media server.
+            let timeout = if document.is_some() { 7200 } else { 300 };
+            let transfer = async {
+                if let Some(source) = document {
+                    if file.kind != velo_core::OutgoingMedia::Document || !data.is_empty() {
+                        return Err("Invalid document source".to_owned());
+                    }
+                    {
+                        let events = ui_sender.clone();
+                        let local = local_id.clone();
+                        document_upload::upload(client, source, move |attempt, bytes, total| {
+                            let _ = events.send(UiEvent::UploadChanged {
+                                local_id: local.clone(),
+                                phase: velo_core::UploadPhase::Body {
+                                    attempt,
+                                    bytes,
+                                    total,
+                                },
+                            });
+                        })
+                        .await
+                    }
+                } else {
+                    client
+                        .upload(data, media_type, options)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            };
             let response = tokio::select! {
                 biased;
                 _ = &mut cancelled => {
                     phase(velo_core::UploadPhase::Cancelled);
                     return;
                 }
-                _ = crate::exec::sleep(std::time::Duration::from_secs(300)) => {
+                _ = crate::exec::sleep(std::time::Duration::from_secs(timeout)) => {
                     notify_send_failed(&ui_sender,&jid_str,&local_id,"Upload timed out".into());
                     return;
                 }
-                response = client.upload(data, media_type, options) => response,
+                response = transfer => response,
             };
             cancelled.close();
             let uploaded = match response {
@@ -3289,15 +3555,22 @@ impl WhatsAppClient {
         self.resolve_avatars.request_named(jids);
     }
 
-    /// Remember that these status updates have been watched.
+    /// Remember that these status updates have been watched, and tell the
+    /// authors so.
     ///
-    /// Local, and deliberately so: WhatsApp's own answer is a status read
-    /// receipt, which is a privacy setting the library does not expose. What
-    /// this buys is the honest half — the ring stops claiming there is
-    /// something new here, and it stays stopped across a restart, which is
-    /// what a front end's own memory of it could not do.
+    /// Two halves of one answer. The store moves each update's own ack to
+    /// `Read`, which is what clears the ring here and survives a restart;
+    /// the network half is the status read receipt WhatsApp itself uses, sent
+    /// to the broadcast with the post's author as `participant` — exactly the
+    /// shape WA Web builds for a status, `class="status"` included.
     ///
-    /// The broadcast's unread cursor is not that answer: it counts one chat
+    /// Only rows that were not already watched are receipted, matching the
+    /// condition the store writes under, so re-opening an update says nothing
+    /// new on the wire. The receipts come after the local write and their
+    /// failure is logged rather than returned: the person has watched the
+    /// update either way, and the ring they are looking at is already clear.
+    ///
+    /// The broadcast's unread cursor is not the answer: it counts one chat
     /// carrying everybody's updates, so clearing it would watch every
     /// contact's run at once.
     ///
@@ -3323,6 +3596,26 @@ impl WhatsAppClient {
                 warn!("the status broadcast address does not parse");
                 return false;
             };
+            // Who posted each update, read before the write below moves its
+            // ack: the receipt has to name the author, and the row is the only
+            // place this side keeps it. Capped at the unread end of the scale
+            // for the reason the writer gives — a row already watched is not
+            // news, and a re-view must not send a second receipt.
+            let mut by_author: HashMap<Jid, Vec<String>> = HashMap::new();
+            for id in &message_ids {
+                match store.message(&broadcast, id).await {
+                    Ok(Some(row))
+                        if !row.from_me && row.status < velo_chat_store::MessageStatus::Read =>
+                    {
+                        by_author
+                            .entry(row.sender_jid.clone())
+                            .or_default()
+                            .push(id.clone());
+                    }
+                    Ok(_) => {}
+                    Err(e) => debug!("could not read status update {id}: {e}"),
+                }
+            }
             // Enqueued and then awaited: the write goes through the same
             // ordered queue as the insert that created the row it targets,
             // and `flush` is what turns "queued" into "committed", which is
@@ -3331,13 +3624,27 @@ impl WhatsAppClient {
                 Ok(()) => store.flush().await,
                 Err(e) => Err(e),
             };
-            match written {
+            let watched = match written {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("failed to record watched status updates: {e}");
                     false
                 }
+            };
+            for (author, ids) in by_author {
+                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                if let Err(e) = live
+                    .client
+                    .mark_as_read(&broadcast, Some(&author), &id_refs)
+                    .await
+                {
+                    warn!(
+                        "failed to send a status read receipt to {}: {e}",
+                        author.observe()
+                    );
+                }
             }
+            watched
         })
     }
 

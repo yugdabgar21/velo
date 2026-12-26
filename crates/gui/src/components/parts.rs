@@ -14,6 +14,7 @@
 //! independent, so a chain reordered around one of these draws the same
 //! element it drew before.
 
+use crate::theme::liquid_glass::LiquidSurface as _;
 use gpui::{App, Div, ElementId, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, div};
 use gpui_component::ActiveTheme as _;
 use gpui_component::Icon;
@@ -100,7 +101,7 @@ pub fn hero_icon(icon: Icon, frame: Pixels, glyph: Pixels, tint: Hsla, cx: &App)
     div()
         .size(frame)
         .rounded_full()
-        .bg(cx.theme().secondary)
+        .glass_card(cx.theme().secondary, cx)
         .border_1()
         .border_color(cx.theme().border)
         .flex()
@@ -165,10 +166,33 @@ pub fn icon_button(
     // state, so a pointer set inside this helper would stay on while a
     // caller chains `.disabled(..)`. Each clickable call site sets its own,
     // gated on the same condition as its handler where one exists.
+    let tooltip = tooltip.into();
     Button::new(id)
         .icon(icon)
         .ghost()
+        .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
         .w(frame)
         .h(frame)
+        .rounded_full()
+}
+
+/// No byte counter for this phase yet. The fixed arc signifies activity,
+/// while the neighbouring label names the real phase.
+pub fn transfer_ring(id: SharedString, cx: &App) -> gpui::AnyElement {
+    use gpui::{Animation, AnimationExt as _, IntoElement as _, Transformation, percentage};
+    let icon = Icon::from(super::ProductIcon::TransferRing)
+        .size(cx.product().metrics.text_body())
+        .text_color(cx.theme().foreground);
+    if cx.reduce_motion() || !crate::motion::continuous(crate::motion::level()) {
+        return icon.into_any_element();
+    }
+    icon.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(950))
+            .repeat_synced()
+            .with_max_fps(30.),
+        |icon, t| icon.transform(Transformation::rotate(percentage(t))),
+    )
+    .into_any_element()
 }

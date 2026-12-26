@@ -327,6 +327,13 @@ impl WhatsAppApp {
                 cx.notify();
                 (s.devices.finish_request(succeeded), preview)
             });
+            let _ = entity.update(cx, |app, cx| {
+                // Left open after a choice: the check moving is the answer,
+                // and the speaker is often the next thing to choose.
+                if app.call_card(cx).device_menu {
+                    cx.notify();
+                }
+            });
             if preview {
                 let _ = entity.update(cx, |app, cx| app.start_camera_preview(cx));
             } else if refresh {

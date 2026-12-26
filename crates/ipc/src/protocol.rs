@@ -452,6 +452,11 @@ pub enum DaemonMessage {
         id: RequestId,
         result: Result<Vec<FileMatch>, String>,
     },
+    /// Private reply to [`ChatAction::Group`], including a requested invite.
+    GroupResult {
+        id: RequestId,
+        result: Result<velo_core::GroupReply, String>,
+    },
     /// The answer to [`ClientRequest::ChatAction`].
     ChatActed {
         id: RequestId,
@@ -526,6 +531,14 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<PageCursor>,
     },
+    /// Subscribed channels, answering [`ClientRequest::ListChannels`].
+    Channels {
+        id: RequestId,
+        channels: Vec<ChannelInfo>,
+    },
+    /// One channel, answering [`ClientRequest::GetChannelInfo`] or
+    /// [`ClientRequest::JoinChannel`].
+    Channel { id: RequestId, channel: ChannelInfo },
     /// Who is in a group, answering [`ClientRequest::GroupMembers`].
     ///
     /// Addressed to the client that asked rather than published, like a page
@@ -540,6 +553,26 @@ pub enum DaemonMessage {
         id: RequestId,
         result: Result<Option<String>, String>,
     },
+    /// The answer to [`ClientRequest::PreviewGroupInvite`].
+    GroupInvitePreview {
+        id: RequestId,
+        result: Result<GroupInvitePreview, String>,
+    },
+    /// The answer to [`ClientRequest::PreviewChannelInvite`].
+    ChannelInvitePreview {
+        id: RequestId,
+        result: Result<ChannelInvitePreview, String>,
+    },
+    /// The answer to [`ClientRequest::JoinGroupInvite`] and
+    /// [`ClientRequest::JoinChannelInvite`].
+    InviteJoined {
+        id: RequestId,
+        result: Result<JoinedInvite, String>,
+    },
+    /// A WhatsApp invite link handed to whichever window is open, by a
+    /// second launch or an OS protocol handler. Broadcast like
+    /// [`DaemonMessage::ShowWindow`]: one window, so there is one to raise.
+    OpenLink { url: String },
     /// The answer to [`ClientRequest::MessageInfo`], addressed to the
     /// window that asked like a page.
     MessageInfo {
@@ -581,6 +614,13 @@ pub enum DaemonMessage {
     /// download that failed comes back as [`DaemonMessage::Error`] under the
     /// same id, like every other request.
     Downloaded { id: RequestId, key: String },
+    /// Advisory plaintext count. Only Downloaded authorizes reading the result.
+    /// A new attempt supersedes any counts from an earlier CDN host.
+    DownloadProgress {
+        id: RequestId,
+        attempt: u32,
+        bytes: u64,
+    },
     /// A command reached the session. Carries no result beyond that: what the
     /// network makes of it arrives as [`DaemonMessage::Update`], or as
     /// [`DaemonMessage::SendFailed`] when it makes nothing of it at all.
@@ -608,6 +648,17 @@ pub enum DaemonMessage {
     /// does, and the daemon keeps the account exactly as it does then. A
     /// client with nothing on screen ignores it, as it does the other.
     HideWindow,
+    /// Velo is being asked to stop, and the window that reads this is meant to
+    /// stop with it: the tray's Quit item, or another client's
+    /// [`ClientRequest::Shutdown`].
+    ///
+    /// Versionless like its neighbours. What separates it from
+    /// [`DaemonMessage::HideWindow`] is what comes next: a hidden window is
+    /// what Open raises again, and a window left standing over a daemon that
+    /// really ended is a front end that reads the closed socket as a daemon
+    /// gone away — so it starts one over the process somebody asked it to
+    /// end, and what they quit comes back wearing the reconnect screen.
+    Quit,
     /// A notification for this conversation was clicked: bring the window
     /// forward with it open. Versionless like [`DaemonMessage::ShowWindow`],
     /// and ignored the same way by a client with no window.
@@ -765,6 +816,15 @@ pub struct SendText {
     /// wrote it, and the line to show in the quote bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted: Option<QuotedMessage>,
+    /// Who `text` mentions, by JID or as everyone in the group.
+    ///
+    /// Empty for an ordinary send. Defaulted so a client that never named
+    /// mentions still talks; omitted on the wire when empty so an ordinary
+    /// send keeps the bytes it had. A daemon that does not know the field
+    /// would deliver `@user` as plain text, which is why the protocol
+    /// version moved with it.
+    #[serde(default, skip_serializing_if = "velo_core::OutgoingMentions::is_empty")]
+    pub mentions: velo_core::OutgoingMentions,
 }
 
 /// Delete one sent message locally or request deletion for everyone.
@@ -920,6 +980,8 @@ pub struct Typing {
 /// Media to fetch. See [`ClientRequest::Download`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_progress: bool,
     pub media: Box<DownloadableMedia>,
 }
 
@@ -1045,6 +1107,60 @@ pub struct GroupMembers {
     pub jid: String,
 }
 
+/// A group behind an invite code, before joining it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInvitePreview {
+    pub jid: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub participant_count: usize,
+    #[serde(default)]
+    pub is_member: bool,
+}
+
+/// A channel behind an invite code, before following it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInvitePreview {
+    pub jid: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub subscriber_count: u64,
+    #[serde(default)]
+    pub is_subscribed: bool,
+}
+
+/// What an invite join produced: the conversation joined, and whether
+/// joining now waits on a group's admins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedInvite {
+    pub jid: String,
+    pub pending_approval: bool,
+}
+
+/// A broadcast channel as the desktop window draws it.
+///
+/// Subscriber counts and descriptions come from the server. A missing
+/// description is unknown, not empty marketing copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub jid: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub subscriber_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+    /// Viewer mute; absent means unknown, not unmuted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_muted: Option<bool>,
+}
+
+/// The channel a follow, unfollow or details request names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRef {
+    pub channel_jid: String,
+}
+
 pub use velo_core::AvatarDemand;
 
 /// Ask the daemon/session to ensure profile pictures for the given chats.
@@ -1072,8 +1188,8 @@ pub struct FileMatch {
     pub from_me: bool,
 }
 
-/// What a chat's menu can do to it. Each is an app-state change WhatsApp
-/// carries to the phone and every linked device.
+/// Actions on one chat, including private reads and group administration, plus
+/// the one status-screen change that is the same kind of write.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ChatAction {
     Pin(bool),
@@ -1083,6 +1199,25 @@ pub enum ChatAction {
     MarkUnread,
     Clear,
     Delete,
+    /// Responds with [`DaemonMessage::GroupResult`] only to the requesting client.
+    Group {
+        actor: String,
+        command: Box<velo_core::GroupCommand>,
+    },
+    /// A confirmed change, bound to the admin account that saw the prompt.
+    ManageMember {
+        actor: String,
+        participant: String,
+        change: velo_core::ParticipantChange,
+    },
+    /// Stop hiding `jid`'s status updates, on the phone too.
+    ///
+    /// A status mute is app state the account holds on the server, not a
+    /// preference of this window: every client, the phone included, is told
+    /// about it again on each sync until a mutation takes it away. So this is
+    /// the only way to clear one somebody no longer sees on their phone, and
+    /// `jid` is the contact whose updates were muted.
+    UnmuteStatus,
 }
 
 /// What a client asks the daemon to do.
@@ -1209,7 +1344,8 @@ pub enum ClientRequest {
         limit: u32,
     },
     /// Change a conversation the way its menu offers: pin, mute, archive,
-    /// mark unread, clear, delete. Answered with [`DaemonMessage::ChatActed`].
+    /// mark unread, clear, delete. Group commands receive [`DaemonMessage::GroupResult`].
+    /// Other actions receive [`DaemonMessage::ChatActed`].
     ChatAction {
         jid: String,
         action: ChatAction,
@@ -1296,8 +1432,10 @@ pub enum ClientRequest {
     /// was watched dies with the front end, and the next one to attach put the
     /// ring back on everything.
     ///
-    /// Nothing is sent to anyone. A status read receipt is a privacy setting
-    /// the library does not expose.
+    /// The daemon records the view durably and sends the status read receipt
+    /// WhatsApp itself spells: the broadcast as the address, the post's author
+    /// as the participant. A view made on another of the account's devices
+    /// comes back as a self receipt and lands in the same column.
     MarkStatusWatched(MarkStatusWatched),
     /// Vote on a poll by option index.
     ///
@@ -1369,6 +1507,17 @@ pub enum ClientRequest {
     /// only goes to the network when the server has said its snapshot is
     /// stale.
     GroupMembers(GroupMembers),
+    /// Channels this account already follows.
+    ///
+    /// Answered with [`DaemonMessage::Channels`]. This is the subscribed
+    /// list, not a directory of every channel on WhatsApp.
+    ListChannels,
+    /// One channel's name, description and subscriber count.
+    GetChannelInfo(ChannelRef),
+    /// Follow a channel by JID. Answered with [`DaemonMessage::Channel`].
+    JoinChannel(ChannelRef),
+    /// Unfollow a channel by JID.
+    LeaveChannel(ChannelRef),
     /// Who one of this account's sent messages was delivered to and read
     /// by, and when: WhatsApp's "Message info". Answered with
     /// [`DaemonMessage::MessageInfo`]. A read of the local store, so it
@@ -1383,6 +1532,26 @@ pub enum ClientRequest {
     /// [`DaemonMessage::ChatFound`].
     FindChat {
         jid: String,
+    },
+    /// Preview the group behind an invite code, without joining.
+    /// Answered with [`DaemonMessage::GroupInvitePreview`].
+    PreviewGroupInvite {
+        invite_code: String,
+    },
+    /// Preview the channel behind an invite code, without following it.
+    /// Answered with [`DaemonMessage::ChannelInvitePreview`].
+    PreviewChannelInvite {
+        invite_code: String,
+    },
+    /// Join the group behind an invite code.
+    /// Answered with [`DaemonMessage::InviteJoined`].
+    JoinGroupInvite {
+        invite_code: String,
+    },
+    /// Follow a channel by its JID, as shown in a preview.
+    /// Answered with [`DaemonMessage::InviteJoined`].
+    JoinChannelInvite {
+        channel_jid: String,
     },
     /// Ask what this account is taking up on disk.
     ///
@@ -1548,6 +1717,9 @@ pub enum CallDeviceAction {
     TestMicrophone,
     TestSpeaker,
     TestRingtone,
+    /// What the live call's audio is doing. Asked several times a second
+    /// while a call screen is up, so it never waits on a device.
+    Audio,
     /// Allocate increasing IDs per connection with PreviewAdmission. Stopping
     /// an ID also fences every earlier ID so queued starts cannot reopen it.
     StartPreview {
@@ -1572,6 +1744,10 @@ pub enum CallDeviceReply {
     },
     Tested {
         detail: String,
+    },
+    Audio {
+        /// `None` when no call has audio here.
+        status: Option<velo_core::CallAudioStatus>,
     },
     Preview {
         preview_id: velo_core::CameraPreviewId,
@@ -2151,6 +2327,7 @@ mod tests {
         for (frame, bytes) in [
             (DaemonMessage::ShowWindow, r#"{"type":"show_window"}"#),
             (DaemonMessage::HideWindow, r#"{"type":"hide_window"}"#),
+            (DaemonMessage::Quit, r#"{"type":"quit"}"#),
         ] {
             let line = serde_json::to_string(&frame).unwrap();
             assert_eq!(line, bytes);
@@ -2255,6 +2432,7 @@ mod tests {
                     text: "oi".into(),
                     local_id: Some("local-1".into()),
                     quoted: Some(quoted.clone()),
+                    mentions: Default::default(),
                 })),
                 r#"{"request":"send_text","jid":"559900000001@s.whatsapp.net","text":"oi","local_id":"local-1","quoted":{"message_id":"3EB0A","sender":"559900000001@s.whatsapp.net","sender_name":"quem quer que seja","preview":"a linha citada","kind":null}}"#.to_string(),
             ),
@@ -2264,8 +2442,22 @@ mod tests {
                     text: "oi".into(),
                     local_id: None,
                     quoted: None,
+                    mentions: Default::default(),
                 })),
                 r#"{"request":"send_text","jid":"559900000001@s.whatsapp.net","text":"oi","local_id":null}"#.to_string(),
+            ),
+            (
+                ClientRequest::SendText(Box::new(SendText {
+                    jid: "120363000000000000@g.us".into(),
+                    text: "oi @559900000002".into(),
+                    local_id: Some("local-2".into()),
+                    quoted: None,
+                    mentions: velo_core::OutgoingMentions {
+                        members: vec!["559900000002@s.whatsapp.net".into()],
+                        everyone: true,
+                    },
+                })),
+                r#"{"request":"send_text","jid":"120363000000000000@g.us","text":"oi @559900000002","local_id":"local-2","mentions":{"members":["559900000002@s.whatsapp.net"],"everyone":true}}"#.to_string(),
             ),
             (
                 ClientRequest::EditMessage(EditMessage {
@@ -2346,6 +2538,7 @@ mod tests {
             ),
             (
                 ClientRequest::Download(Download {
+                    report_progress: false,
                     media: Box::new(media),
                 }),
                 format!(r#"{{"request":"download","media":{media_json}}}"#),
@@ -2417,6 +2610,34 @@ mod tests {
                     jid: "120363000000000001@g.us".into(),
                 }),
                 r#"{"request":"group_members","jid":"120363000000000001@g.us"}"#.to_string(),
+            ),
+            (
+                ClientRequest::ListChannels,
+                r#"{"request":"list_channels"}"#.to_string(),
+            ),
+            (
+                ClientRequest::GetChannelInfo(ChannelRef {
+                    channel_jid: "123@newsletter".into(),
+                }),
+                r#"{"request":"get_channel_info","channel_jid":"123@newsletter"}"#.to_string(),
+            ),
+            (
+                ClientRequest::JoinChannel(ChannelRef {
+                    channel_jid: "123@newsletter".into(),
+                }),
+                r#"{"request":"join_channel","channel_jid":"123@newsletter"}"#.to_string(),
+            ),
+            (
+                ClientRequest::JoinChannelInvite {
+                    channel_jid: "123@newsletter".into(),
+                },
+                r#"{"request":"join_channel_invite","channel_jid":"123@newsletter"}"#.to_string(),
+            ),
+            (
+                ClientRequest::LeaveChannel(ChannelRef {
+                    channel_jid: "123@newsletter".into(),
+                }),
+                r#"{"request":"leave_channel","channel_jid":"123@newsletter"}"#.to_string(),
             ),
             (
                 ClientRequest::InstallPlugin(InstallPlugin {
@@ -2533,6 +2754,107 @@ mod tests {
     /// key and everybody but the reader carries no `is_self` — a roster is
     /// one frame per group opened and most of its entries are neither.
     #[test]
+    fn private_group_reads_and_reviews_keep_their_identity_on_the_wire() {
+        use velo_core::{GroupApplication, GroupCommand, GroupReply};
+        for command in [
+            GroupCommand::CopyInvite,
+            GroupCommand::Review {
+                jid: "20@lid".into(),
+                requested_at: Some(5),
+                approve: false,
+            },
+        ] {
+            let request = ClientRequest::ChatAction {
+                jid: "123@g.us".into(),
+                action: ChatAction::Group {
+                    actor: "10@lid".into(),
+                    command: Box::new(command),
+                },
+            };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ClientRequest>(&bytes).unwrap(),
+                request
+            );
+        }
+        for result in [
+            GroupReply::Invite("https://chat.whatsapp.com/SyntheticCode".into()),
+            GroupReply::Applications(vec![GroupApplication {
+                jid: "20@lid".into(),
+                requested_at: Some(5),
+                name: Some("SyntheticName".into()),
+            }]),
+            GroupReply::Accepted,
+        ] {
+            let reply = DaemonMessage::GroupResult {
+                id: 45,
+                result: Ok(result),
+            };
+            let debug = format!("{reply:?}");
+            assert!(!debug.contains("Synthetic"));
+            assert!(!debug.contains("20@lid"));
+            let bytes = serde_json::to_vec(&reply).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<DaemonMessage>(&bytes).unwrap(),
+                reply
+            );
+        }
+    }
+
+    #[test]
+    fn member_mutations_bind_group_actor_and_target_on_the_wire() {
+        use velo_core::ParticipantChange::*;
+        for change in [Add, Promote, Demote, Remove] {
+            let request = ClientRequest::ChatAction {
+                jid: "123@g.us".into(),
+                action: ChatAction::ManageMember {
+                    actor: "1@lid".into(),
+                    participant: "12025550123@s.whatsapp.net".into(),
+                    change,
+                },
+            };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ClientRequest>(&bytes).unwrap(),
+                request
+            );
+        }
+    }
+
+    #[test]
+    fn a_channel_list_survives_both_directions_of_the_wire() {
+        let answered = DaemonMessage::Channels {
+            id: 4,
+            channels: vec![ChannelInfo {
+                jid: "123@newsletter".into(),
+                name: "News".into(),
+                description: Some("Daily".into()),
+                subscriber_count: 12,
+                picture_url: None,
+                is_muted: Some(false),
+            }],
+        };
+        let line = serde_json::to_string(&answered).expect("channel list serializes");
+        assert_eq!(
+            serde_json::from_str::<DaemonMessage>(&line).unwrap(),
+            answered
+        );
+        let one = DaemonMessage::Channel {
+            id: 5,
+            channel: ChannelInfo {
+                jid: "123@newsletter".into(),
+                name: "News".into(),
+                description: None,
+                subscriber_count: 12,
+                picture_url: None,
+                is_muted: None,
+            },
+        };
+        let line = serde_json::to_string(&one).expect("channel serializes");
+        assert_eq!(serde_json::from_str::<DaemonMessage>(&line).unwrap(), one);
+    }
+
+    #[test]
     fn a_group_roster_survives_both_directions_of_the_wire() {
         let answered = DaemonMessage::GroupMembers {
             id: 11,
@@ -2542,17 +2864,21 @@ mod tests {
                     velo_core::GroupMember {
                         jid: "559900000001@s.whatsapp.net".into(),
                         name: Some("Ana".into()),
+                        phone: None,
                         is_self: false,
                         is_admin: false,
                     },
                     velo_core::GroupMember {
                         jid: "559900000002@s.whatsapp.net".into(),
                         name: None,
+                        phone: None,
                         is_self: true,
                         is_admin: false,
                     },
                 ],
                 posting_blocked: None,
+                details: None,
+                posting_known: false,
             },
         };
         let line = serde_json::to_string(&answered).expect("an answer is writable");
@@ -2565,6 +2891,32 @@ mod tests {
             serde_json::from_str::<DaemonMessage>(&line).unwrap(),
             answered
         );
+    }
+
+    #[test]
+    fn group_settings_require_both_permissions_and_preserve_legacy_rosters() {
+        let line = r#"{"type":"group_members","id":11,"roster":{"jid":"group@g.us","members":[],"details":{"description":"Club","announce_only":true,"locked":false}}}"#;
+        let answer = serde_json::from_str::<DaemonMessage>(line).unwrap();
+        assert_eq!(serde_json::to_string(&answer).unwrap(), line);
+        // A partial settings record must never default to open permissions.
+        let partial = line.replace(r#","locked":false"#, "");
+        assert!(serde_json::from_str::<DaemonMessage>(&partial).is_err());
+
+        // The previous recipient has no details field and ignores additions.
+        #[derive(serde::Deserialize)]
+        struct LegacyRoster {
+            jid: String,
+            members: Vec<velo_core::GroupMember>,
+            posting_blocked: Option<velo_core::PostingBlock>,
+        }
+        let DaemonMessage::GroupMembers { roster, .. } = answer else {
+            panic!("unexpected response");
+        };
+        let legacy: LegacyRoster =
+            serde_json::from_value(serde_json::to_value(&roster).unwrap()).unwrap();
+        assert_eq!(legacy.jid, roster.jid);
+        assert_eq!(legacy.members, roster.members);
+        assert_eq!(legacy.posting_blocked, roster.posting_blocked);
     }
 
     /// Every send accepts a frame that leaves `local_id` out.
@@ -2640,6 +2992,7 @@ mod device_contract_tests {
             CallDeviceAction::TestMicrophone,
             CallDeviceAction::TestSpeaker,
             CallDeviceAction::TestRingtone,
+            CallDeviceAction::Audio,
             CallDeviceAction::StartPreview { preview_id },
             CallDeviceAction::PreviewFrame { preview_id },
             CallDeviceAction::CancelPreview { preview_id },

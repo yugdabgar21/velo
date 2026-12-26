@@ -57,6 +57,28 @@ impl Rgb {
         };
         0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
+
+    /// The WCAG 2.1 contrast ratio between two colours.
+    pub fn contrast(self, other: Self) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// How far apart two colours are in sRGB, as the straight distance
+    /// between their channel values.
+    ///
+    /// Luminance contrast alone would call a blue and a grey of the same
+    /// lightness identical, which is the wrong answer for two small icons
+    /// whose only difference is hue.
+    pub fn distance(self, other: Self) -> f32 {
+        let channel = |shift: u32| {
+            let a = ((self.0 >> shift) & 0xff) as f32;
+            let b = ((other.0 >> shift) & 0xff) as f32;
+            a - b
+        };
+        let (r, g, b) = (channel(16), channel(8), channel(0));
+        (r * r + g * g + b * b).sqrt()
+    }
 }
 
 impl fmt::Display for Rgb {
@@ -185,7 +207,116 @@ pub struct Palette {
     pub speakers: [Rgb; 7],
 }
 
+/// Contrast a delivered tick must clear against the sent bubble. The dull
+/// tick is drawn in the bubble's own hue, and thin strokes below this fade
+/// on the dark presets.
+const DELIVERED_TICK_CONTRAST: f32 = 4.0;
+
+/// Contrast a read tick must clear against the surface it sits on. WCAG AA
+/// for text; the ticks are small enough that the 3:1 graphics floor leaves
+/// them hard to pick out.
+const READ_TICK_CONTRAST: f32 = 4.5;
+
+/// How far, in sRGB channel distance, a read tick has to sit from the
+/// delivered tick. Both are double ticks, so at icon size the colour is the
+/// only thing separating "delivered" from "read".
+const READ_TICK_SEPARATION: f32 = 80.0;
+
+/// Mix `colour` toward `target` only as far as `floor` requires against
+/// `ground`.
+fn lift_to_contrast(colour: Rgb, target: Rgb, ground: Rgb, floor: f32) -> Rgb {
+    if colour.contrast(ground) >= floor || target.contrast(ground) < floor {
+        return colour;
+    }
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    for _ in 0..16 {
+        let mid = (low + high) * 0.5;
+        if colour.mix(target, mid).contrast(ground) >= floor {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    colour.mix(target, high)
+}
+
+/// Pull a colour away from its own mean, clamped to the sRGB cube.
+fn saturate(colour: Rgb, amount: f32) -> Rgb {
+    let channel = |shift: u32| ((colour.0 >> shift) & 0xff) as f32;
+    let (r, g, b) = (channel(16), channel(8), channel(0));
+    let mean = (r + g + b) / 3.0;
+    let adjust = |c: f32| (mean + (c - mean) * amount).round().clamp(0.0, 255.0) as u32;
+    Rgb((adjust(r) << 16) | (adjust(g) << 8) | adjust(b))
+}
+
 impl Palette {
+    /// The quiet ink a tick uses on an outgoing bubble: the bubble colour
+    /// lifted toward the body ink until it clears the delivered-tick floor,
+    /// so the dull tick stays visible. Shared by the bubble's timestamp and
+    /// its delivered ticks.
+    pub fn bubble_tick(&self) -> Rgb {
+        let quiet = self.message_sent.mix(self.foreground, 0.55);
+        lift_to_contrast(
+            quiet,
+            self.on(self.message_sent),
+            self.message_sent,
+            DELIVERED_TICK_CONTRAST,
+        )
+    }
+
+    /// The ink for a read (double) tick drawn on `ground`.
+    ///
+    /// Read and delivered are both double ticks, so the step to read is told
+    /// by colour alone. `delivered` is the ink the same tick was drawn in
+    /// before, passed in so the choice is measured against what the eye saw.
+    /// The search starts from `info`, `ring` and `primary`, tries small
+    /// saturation and mix-to-readable steps, keeps only colours that clear
+    /// [`READ_TICK_CONTRAST`] on `ground` and [`READ_TICK_SEPARATION`] from
+    /// `delivered`, and picks the least adjusted one. That turns the blue
+    /// tick pale on a blue sent bubble and deep blue on a pale one without
+    /// introducing a colour outside the palette.
+    pub fn read_tick(&self, ground: Rgb, delivered: Rgb) -> Rgb {
+        let target = self.on(ground);
+        let candidates = [self.info, self.ring, self.primary];
+        let mut best: Option<(Rgb, f32)> = None;
+        let mut widest = target;
+        let mut widest_separation = f32::MIN;
+        for candidate in candidates {
+            for saturation_step in 0..=10 {
+                let start = if saturation_step == 0 {
+                    candidate
+                } else {
+                    saturate(candidate, 1.0 + saturation_step as f32 * 0.05)
+                };
+                for mix_step in 0..=40 {
+                    let t = mix_step as f32 / 40.0;
+                    let colour = start.mix(target, t);
+                    if colour.contrast(ground) < READ_TICK_CONTRAST {
+                        continue;
+                    }
+                    let separation = colour.distance(delivered);
+                    if separation > widest_separation {
+                        widest = colour;
+                        widest_separation = separation;
+                    }
+                    if separation < READ_TICK_SEPARATION {
+                        continue;
+                    }
+                    let cost = t + saturation_step as f32 * 0.05 * 0.5;
+                    let better = match best {
+                        Some((_, best_cost)) => cost < best_cost - 1e-6,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((colour, cost));
+                    }
+                }
+            }
+        }
+        best.map_or(widest, |(colour, _)| colour)
+    }
+
     /// The foreground that reads on `surface`, chosen by *measuring* both
     /// candidates rather than by guessing from the surface alone.
     ///
@@ -260,11 +391,16 @@ pub enum Preset {
     SolarizedLight,
     MidnightBlue,
     DiscordDark,
+    MirrorGlass,
+    LiquidGlassDark,
+    LiquidGlassLight,
+    ClearDark,
+    ClearLight,
 }
 
 impl Preset {
     /// Every preset, in the order Settings offers them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 29] = [
         Self::ClassicDark,
         Self::ClassicLight,
         Self::UltramarineDark,
@@ -289,6 +425,11 @@ impl Preset {
         Self::SolarizedLight,
         Self::MidnightBlue,
         Self::DiscordDark,
+        Self::MirrorGlass,
+        Self::LiquidGlassDark,
+        Self::LiquidGlassLight,
+        Self::ClearDark,
+        Self::ClearLight,
     ];
 
     /// The value written to `extends`.
@@ -318,6 +459,11 @@ impl Preset {
             Self::SolarizedLight => "solarized-light",
             Self::MidnightBlue => "midnight-blue",
             Self::DiscordDark => "discord",
+            Self::MirrorGlass => "mirror-glass",
+            Self::LiquidGlassDark => "liquid-glass-dark",
+            Self::LiquidGlassLight => "liquid-glass-light",
+            Self::ClearDark => "liquid-clear-dark",
+            Self::ClearLight => "liquid-clear-light",
         }
     }
 
@@ -347,14 +493,28 @@ impl Preset {
             Self::SolarizedLight => "Solarized Light",
             Self::MidnightBlue => "Midnight Blue",
             Self::DiscordDark => "Discord-inspired",
+            Self::MirrorGlass => "Mirror Glass",
+            Self::LiquidGlassDark => "Liquid Glass Dark",
+            Self::LiquidGlassLight => "Liquid Glass Light",
+            Self::ClearDark => "Liquid Clear Dark",
+            Self::ClearLight => "Liquid Clear Light",
         }
     }
 
-    /// Whether the preset wants gpui-component's dark base theme underneath.
+    pub fn is_liquid(self) -> bool {
+        self.is_clear() || matches!(self, Self::LiquidGlassDark | Self::LiquidGlassLight)
+    }
+
+    pub fn is_clear(self) -> bool {
+        matches!(self, Self::ClearDark | Self::ClearLight)
+    }
+
     pub fn is_dark(self) -> bool {
         !matches!(
             self,
-            Self::TokyoNightLight
+            Self::LiquidGlassLight
+                | Self::ClearLight
+                | Self::TokyoNightLight
                 | Self::UltramarineLight
                 | Self::ClassicLight
                 | Self::CatppuccinLatte
@@ -389,6 +549,45 @@ impl Preset {
             Self::SolarizedLight => SOLARIZEDLIGHT,
             Self::MidnightBlue => MIDNIGHTBLUE,
             Self::DiscordDark => DISCORDDARK,
+            Self::MirrorGlass => MIRROR_GLASS,
+            Self::ClearDark => Palette {
+                background: rgb(0x090e18),
+                sidebar: rgb(0x0b1220),
+                secondary: rgb(0x182436),
+                elevated: rgb(0x1c283b),
+                message_sent: rgb(0x06365e),
+                message_received: rgb(0x101d2d),
+                primary: rgb(0x9cdaff),
+                ring: rgb(0x87d6ff),
+                list_active: rgb(0x183f61),
+                ..MIRROR_GLASS
+            },
+            Self::ClearLight => Palette {
+                sidebar: rgb(0xf8fbff),
+                elevated: rgb(0xf5f9ff),
+                message_sent: rgb(0xd4edff),
+                message_received: rgb(0xf9fcff),
+                ..Self::LiquidGlassLight.palette()
+            },
+            Self::LiquidGlassDark => Palette {
+                primary: rgb(0x83caff),
+                message_sent: rgb(0x0c355b),
+                list_active: rgb(0x21486b),
+                ..MIRROR_GLASS
+            },
+            Self::LiquidGlassLight => Palette {
+                primary: rgb(0x004e9e),
+                ring: rgb(0x2871bc),
+                muted_foreground: rgb(0x293c50),
+                subtle_foreground: rgb(0x394f66),
+                faint_foreground: rgb(0x596c80),
+                danger: rgb(0xa51a32),
+                message_sent: rgb(0xcce6ff),
+                list_active: rgb(0xd3e9ff),
+                sidebar: rgb(0xf7faff),
+                border: rgb(0xc9d7e7),
+                ..CLASSIC_LIGHT
+            },
         }
     }
 }
@@ -873,9 +1072,26 @@ pub const DISCORDDARK: Palette = themed(
     0xa5acf8, 0x3c4270, 0x383a40, 0xf89799, 0xf0b232, 0x38bbfd,
 );
 
+/// Blue slate with sea-glass accents. Leave headroom for reflected light
+/// under secondary text and for the warmer colours of Sunset and Ember.
+pub const MIRROR_GLASS: Palette = Palette {
+    muted_foreground: rgb(0xcfe0ef),
+    subtle_foreground: rgb(0xb3c8df),
+    faint_foreground: rgb(0x9bb2c9),
+    danger: rgb(0xffb2b9),
+    ring: rgb(0x9dcaff),
+    list_active: rgb(0x214559),
+    ..themed(
+        true, 0x0b141f, 0x111d2b, 0x1c2b3c, 0x26374b, 0xf2f8ff, 0xc3d4e6, 0xa1b8ce, 0x8197ae,
+        0x34495e, 0x67e1cf, 0x124952, 0x223447, 0xff96a1, 0xffd48a, 0x91ceff,
+    )
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::material::Glass;
+    use crate::theme::wallpaper::Wallpaper;
 
     /// The contrast a pair of colours has, per WCAG 2.1.
     fn contrast(a: Rgb, b: Rgb) -> f32 {
@@ -969,6 +1185,74 @@ mod tests {
                         preset.id(),
                     );
                 }
+            }
+        }
+    }
+
+    /// The read tick is the only thing separating "seen" from "delivered" on
+    /// a double tick, so every preset must clear the same two floors on every
+    /// surface a tick is drawn on: AA contrast against that surface, and a
+    /// clear colour gap from the delivered ink it replaces.
+    #[test]
+    fn every_read_tick_is_legible_and_apart_from_delivered() {
+        for preset in Preset::ALL {
+            let p = preset.palette();
+            let delivered = p.bubble_tick();
+            let delivered_contrast = delivered.contrast(p.message_sent);
+            assert!(
+                delivered_contrast >= DELIVERED_TICK_CONTRAST,
+                "{}: delivered tick {delivered} on sent bubble is {delivered_contrast:.2}:1, below {DELIVERED_TICK_CONTRAST}:1",
+                preset.id(),
+            );
+            let grounds = [
+                ("sent bubble", p.message_sent, delivered),
+                ("background", p.background, p.subtle_foreground),
+                ("sidebar", p.sidebar, p.subtle_foreground),
+                ("secondary", p.secondary, p.subtle_foreground),
+                ("elevated", p.elevated, p.subtle_foreground),
+                ("selected row", p.list_active, p.subtle_foreground),
+            ];
+            for (surface, ground, delivered) in grounds {
+                let tick = p.read_tick(ground, delivered);
+                let contrast = tick.contrast(ground);
+                assert!(
+                    contrast >= READ_TICK_CONTRAST,
+                    "{}: read tick {tick} on {surface} is {contrast:.2}:1, below {READ_TICK_CONTRAST}:1",
+                    preset.id(),
+                );
+                let separation = tick.distance(delivered);
+                assert!(
+                    separation >= READ_TICK_SEPARATION,
+                    "{}: read tick {tick} on {surface} is only {separation:.1} from delivered {delivered}",
+                    preset.id(),
+                );
+            }
+
+            // The glass presets do not paint the solid bubble colour: their
+            // bubbles are translucent gradients. The ticks must clear the
+            // same floors on the composite the glass resolves to.
+            if let Some(glass) = Glass::resolve(preset, p, Wallpaper::Classic) {
+                let delivered = p.muted_foreground;
+                let ground = glass.sent_ground;
+                let delivered_contrast = delivered.contrast(ground);
+                assert!(
+                    delivered_contrast >= DELIVERED_TICK_CONTRAST,
+                    "{}: glass delivered tick {delivered} on {ground} is {delivered_contrast:.2}:1, below {DELIVERED_TICK_CONTRAST}:1",
+                    preset.id(),
+                );
+                let tick = p.read_tick(ground, delivered);
+                let contrast = tick.contrast(ground);
+                assert!(
+                    contrast >= READ_TICK_CONTRAST,
+                    "{}: glass read tick {tick} on {ground} is {contrast:.2}:1, below {READ_TICK_CONTRAST}:1",
+                    preset.id(),
+                );
+                let separation = tick.distance(delivered);
+                assert!(
+                    separation >= READ_TICK_SEPARATION,
+                    "{}: glass read tick {tick} on {ground} is only {separation:.1} from delivered {delivered}",
+                    preset.id(),
+                );
             }
         }
     }

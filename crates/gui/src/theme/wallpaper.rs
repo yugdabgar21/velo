@@ -1,11 +1,8 @@
 //! Chat wallpapers: what the conversation is drawn on.
 //!
-//! Sixteen, each in a light and a dark form chosen by the active preset. All
-//! of them are drawn by the GPU — gradients, glows, and one pattern of dots
-//! laid out from the rem — with no image files, nothing decoded and nothing
-//! to keep in memory, so switching is instant and an idle window costs the
-//! same as a plain one. They are this project's own designs: none
-//! reproduces another app's artwork.
+//! Most backgrounds are procedural. The two photographic and optical
+//! designs use cached embedded resources shared with the Appearance picker.
+//! The image is stationary while the virtualized conversation scrolls.
 //!
 //! Colours live here rather than in the palette for the reason the palette
 //! gives for its speaker ramp: a wallpaper is a *set* of stops chosen to sit
@@ -17,12 +14,12 @@ use std::fmt;
 use std::str::FromStr;
 
 use gpui::{
-    Bounds, Div, Hsla, ParentElement as _, Styled as _, canvas, div, linear_color_stop,
-    linear_gradient, point, size,
+    Bounds, Div, Hsla, ParentElement as _, Styled as _, StyledImage as _, canvas, div,
+    linear_color_stop, linear_gradient, point, size,
 };
 use serde::{Deserialize, Serialize};
 
-use super::palette::{Palette, Rgb};
+use super::palette::{Palette, Preset, Rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,14 +59,53 @@ pub enum Wallpaper {
     Midnight,
     /// Neutral slate grey.
     Graphite,
+    BlueTide,
+    AuroraVeil,
+    OceanGlass,
+    LiquidMercury,
+    MidnightBlue,
+    SunsetCoast,
+    NorthernLights,
+    SoftMesh,
+    DeepSpace,
+    FrostedPeaks,
+    LiquidRibbons,
+    LagoonFold,
+    OrchidSilk,
+    AlpineDawn,
+    PacificMist,
+    SolarBloom,
+    LunarEclipse,
+    GoldenCoast,
 }
+
+const AURORA: (u32, u32) = (0x2dd4bf, 0x8b5cf6);
+const SUNSET: (u32, u32) = (0xfb923c, 0xec4899);
 
 impl Wallpaper {
     /// In the order Settings offers them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 34] = [
         Self::Classic,
         Self::Mist,
         Self::Plain,
+        Self::BlueTide,
+        Self::AuroraVeil,
+        Self::OceanGlass,
+        Self::LiquidMercury,
+        Self::MidnightBlue,
+        Self::SunsetCoast,
+        Self::NorthernLights,
+        Self::SoftMesh,
+        Self::DeepSpace,
+        Self::FrostedPeaks,
+        Self::LiquidRibbons,
+        Self::LagoonFold,
+        Self::OrchidSilk,
+        Self::AlpineDawn,
+        Self::PacificMist,
+        Self::SolarBloom,
+        Self::LunarEclipse,
+        Self::GoldenCoast,
         Self::Dots,
         Self::Aurora,
         Self::Sunset,
@@ -104,6 +140,24 @@ impl Wallpaper {
             Self::Sand => "sand",
             Self::Midnight => "midnight",
             Self::Graphite => "graphite",
+            Self::BlueTide => "blue-tide",
+            Self::AuroraVeil => "aurora-veil",
+            Self::OceanGlass => "ocean-glass",
+            Self::LiquidMercury => "liquid-mercury",
+            Self::MidnightBlue => "midnight-blue",
+            Self::SunsetCoast => "sunset-coast",
+            Self::NorthernLights => "northern-lights",
+            Self::SoftMesh => "soft-mesh",
+            Self::DeepSpace => "deep-space",
+            Self::FrostedPeaks => "frosted-peaks",
+            Self::LiquidRibbons => "liquid-ribbons",
+            Self::LagoonFold => "lagoon-fold",
+            Self::OrchidSilk => "orchid-silk",
+            Self::AlpineDawn => "alpine-dawn",
+            Self::PacificMist => "pacific-mist",
+            Self::SolarBloom => "solar-bloom",
+            Self::LunarEclipse => "lunar-eclipse",
+            Self::GoldenCoast => "golden-coast",
         }
     }
 
@@ -125,6 +179,48 @@ impl Wallpaper {
             Self::Sand => "Sand",
             Self::Midnight => "Midnight",
             Self::Graphite => "Graphite",
+            Self::BlueTide => "Blue Tide",
+            Self::AuroraVeil => "Aurora Veil",
+            Self::OceanGlass => "Ocean Glass",
+            Self::LiquidMercury => "Liquid Mercury",
+            Self::MidnightBlue => "Midnight Blue",
+            Self::SunsetCoast => "Sunset Coast",
+            Self::NorthernLights => "Northern Lights",
+            Self::SoftMesh => "Soft Mesh",
+            Self::DeepSpace => "Deep Space",
+            Self::FrostedPeaks => "Frosted Peaks",
+            Self::LiquidRibbons => "Liquid Ribbons",
+            Self::LagoonFold => "Lagoon Fold",
+            Self::OrchidSilk => "Orchid Silk",
+            Self::AlpineDawn => "Alpine Dawn",
+            Self::PacificMist => "Pacific Mist",
+            Self::SolarBloom => "Solar Bloom",
+            Self::LunarEclipse => "Lunar Eclipse",
+            Self::GoldenCoast => "Golden Coast",
+        }
+    }
+
+    pub fn image(self) -> Option<&'static str> {
+        match self {
+            Self::BlueTide => Some("wallpapers/blue-tide.jpg"),
+            Self::AuroraVeil => Some("wallpapers/aurora-veil.jpg"),
+            Self::OceanGlass => Some("wallpapers/ocean-glass.jpg"),
+            Self::LiquidMercury => Some("wallpapers/liquid-mercury.jpg"),
+            Self::MidnightBlue => Some("wallpapers/midnight-blue.jpg"),
+            Self::SunsetCoast => Some("wallpapers/sunset-coast.jpg"),
+            Self::NorthernLights => Some("wallpapers/northern-lights.jpg"),
+            Self::SoftMesh => Some("wallpapers/soft-mesh.jpg"),
+            Self::DeepSpace => Some("wallpapers/deep-space.jpg"),
+            Self::FrostedPeaks => Some("wallpapers/frosted-peaks.jpg"),
+            Self::LiquidRibbons => Some("wallpapers/liquid-ribbons.jpg"),
+            Self::LagoonFold => Some("wallpapers/lagoon-fold.jpg"),
+            Self::OrchidSilk => Some("wallpapers/orchid-silk.jpg"),
+            Self::AlpineDawn => Some("wallpapers/alpine-dawn.jpg"),
+            Self::PacificMist => Some("wallpapers/pacific-mist.jpg"),
+            Self::SolarBloom => Some("wallpapers/solar-bloom.jpg"),
+            Self::LunarEclipse => Some("wallpapers/lunar-eclipse.jpg"),
+            Self::GoldenCoast => Some("wallpapers/golden-coast.jpg"),
+            _ => None,
         }
     }
 
@@ -132,7 +228,30 @@ impl Wallpaper {
     /// or light theme. `None` for the wallpapers that are the ground itself.
     fn tint(self, dark: bool) -> Option<Rgb> {
         let (dark_tint, light_tint) = match self {
-            Self::Classic | Self::Mist | Self::Plain | Self::Aurora | Self::Sunset | Self::Dots => {
+            Self::Classic
+            | Self::Mist
+            | Self::Plain
+            | Self::Aurora
+            | Self::Sunset
+            | Self::Dots
+            | Self::BlueTide
+            | Self::AuroraVeil
+            | Self::OceanGlass
+            | Self::LiquidMercury
+            | Self::MidnightBlue
+            | Self::SunsetCoast
+            | Self::NorthernLights
+            | Self::SoftMesh
+            | Self::DeepSpace
+            | Self::FrostedPeaks
+            | Self::LiquidRibbons
+            | Self::LagoonFold
+            | Self::OrchidSilk
+            | Self::AlpineDawn
+            | Self::PacificMist
+            | Self::SolarBloom
+            | Self::LunarEclipse
+            | Self::GoldenCoast => {
                 return None;
             }
             Self::Dusk => (0x221a3d, 0xece6fb),
@@ -149,16 +268,73 @@ impl Wallpaper {
         Some(Rgb(if dark { dark_tint } else { light_tint }))
     }
 
+    /// A representative sample for neighbouring chrome, using the same
+    /// stops as paint. Avoid sampling the rendered window on every frame.
+    pub(super) fn reflection(self, palette: &Palette) -> Rgb {
+        match self {
+            Self::Classic => palette.background.mix(palette.ring, 0.12),
+            Self::Aurora => palette.background.mix(Rgb(AURORA.0), 0.20),
+            Self::Sunset => palette.background.mix(Rgb(SUNSET.0), 0.20),
+            Self::BlueTide => Rgb(0x249adf),
+            Self::AuroraVeil => Rgb(0x976ded),
+            Self::OceanGlass => Rgb(0x069fda),
+            Self::LiquidMercury => Rgb(0x999ab0),
+            Self::MidnightBlue => Rgb(0x3164ca),
+            Self::SunsetCoast => Rgb(0xf08e75),
+            Self::NorthernLights => Rgb(0x42cbac),
+            Self::SoftMesh => Rgb(0xd985b4),
+            Self::DeepSpace => Rgb(0x7646bb),
+            Self::FrostedPeaks => Rgb(0x999dd4),
+            Self::LiquidRibbons => Rgb(0xe2458d),
+            Self::LagoonFold => Rgb(0x128caf),
+            Self::OrchidSilk => Rgb(0x9964d9),
+            Self::AlpineDawn => Rgb(0xe59781),
+            Self::PacificMist => Rgb(0x497e98),
+            Self::SolarBloom => Rgb(0xeb6760),
+            Self::LunarEclipse => Rgb(0x5252ac),
+            Self::GoldenCoast => Rgb(0xf98a46),
+            Self::Mist => palette.background.mix(palette.ring, 0.16),
+            _ => self.tint(true).unwrap_or(palette.background),
+        }
+    }
+
     /// Paint this wallpaper behind `content`.
     ///
     /// Returns a full-size box whose background is the wallpaper. The glow
     /// of `Mist` is a second, translucent layer over the ground, which is
     /// why this returns an element rather than a single fill.
-    pub fn paint(self, palette: &Palette, dark: bool) -> Div {
+    pub fn paint(self, palette: &Palette, preset: Preset) -> Div {
+        let dark = preset.is_dark();
         let ground = hsla(palette.background);
         let base = div().size_full().relative();
+        if let Some(path) = self.image() {
+            return base
+                .bg(ground)
+                .overflow_hidden()
+                .child(
+                    gpui::img(path)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .child(div().absolute().inset_0().bg(ground.opacity(if dark {
+                    0.14
+                } else {
+                    0.19
+                })));
+        }
         match self {
             Self::Plain => base.bg(ground),
+            // Classic under glass picks up the material's cool reflection.
+            // Plain and every explicitly chosen artwork retain their own paint.
+            Self::Classic if preset == Preset::MirrorGlass || preset.is_liquid() => {
+                base.bg(linear_gradient(
+                    147.,
+                    linear_color_stop(hsla(self.reflection(palette)), 0.),
+                    linear_color_stop(ground, 0.92),
+                ))
+            }
             Self::Classic => base.bg(gpui::rgb(if dark { 0x111212 } else { 0xefeae2 })),
             Self::Mist => {
                 // The theme's own accent, so the glow follows a theme.json
@@ -172,8 +348,8 @@ impl Wallpaper {
                         linear_color_stop(clear, 0.65),
                     )))
             }
-            Self::Aurora => glows(base.bg(ground), (0x2dd4bf, 0x8b5cf6), dark),
-            Self::Sunset => glows(base.bg(ground), (0xfb923c, 0xec4899), dark),
+            Self::Aurora => glows(base.bg(ground), AURORA, dark),
+            Self::Sunset => glows(base.bg(ground), SUNSET, dark),
             Self::Dots => {
                 let dot = hsla(palette.foreground).opacity(if dark { 0.07 } else { 0.08 });
                 base.bg(ground).child(
@@ -227,8 +403,20 @@ impl Wallpaper {
 
     /// A small swatch of this wallpaper for the picker: the same paint, at
     /// whatever size the caller gives the box.
-    pub fn swatch(self, palette: &Palette, dark: bool) -> Div {
-        self.paint(palette, dark)
+    pub fn swatch(self, palette: &Palette, preset: Preset) -> Div {
+        if let Some(path) = self
+            .image()
+            .filter(|_| !matches!(self, Self::GoldenCoast | Self::BlueTide))
+        {
+            return div().size_full().overflow_hidden().child(
+                gpui::img(gpui::SharedString::from(
+                    path.replace("wallpapers/", "wallpapers/previews/"),
+                ))
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover),
+            );
+        }
+        self.paint(palette, preset)
     }
 }
 

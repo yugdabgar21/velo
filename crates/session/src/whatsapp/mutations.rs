@@ -6,8 +6,11 @@
 //! synchronous constructor returning a [`Task`] that resolves once the network
 //! answered, with failures as strings a front end can display.
 
+use std::sync::Arc;
+
 use velo_chat_store::{MessageKind, MessageStatus};
 
+use whatsapp_rust::wacore::types::events::{Event, UserStatusMuteUpdate};
 use whatsapp_rust::wacore_binary::jid::{Jid, JidExt as _, observe_str};
 use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
 
@@ -652,6 +655,65 @@ impl WhatsAppClient {
         })
     }
 
+    /// Unmute one contact's status updates, on every device.
+    ///
+    /// A status mute is app state the account holds on the server, not a
+    /// preference of this window: the phone reads the same record, so a
+    /// contact it no longer shows as muted stays muted here until a mutation
+    /// takes the record away. This is that mutation.
+    ///
+    /// The store is told the same thing the mutation says, because the server
+    /// does not echo this device's own patch back: without it the muted list
+    /// would keep the contact until the next sync from somewhere else.
+    pub fn unmute_status_author(&self, jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let author: Jid = jid
+                .parse()
+                .map_err(|_| "not a contact address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            // A status mute is indexed by one wire spelling of a person, and
+            // the server may hold it under either half of a PN/LID pair: the
+            // mutes in one store were split between the two for the same
+            // contacts. Write the unmute under every proven identity, or the
+            // half left behind is replayed on the next sync and the contact
+            // comes back.
+            let identities = live
+                .chat_store
+                .chat_identities(&author.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            for identity in identities {
+                let Ok(identity) = identity.parse::<Jid>() else {
+                    continue;
+                };
+                live.client
+                    .chat_actions()
+                    .set_user_status_mute(&identity, false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let now = whatsapp_rust::wacore::time::now_utc();
+            let mut action = wa::sync_action_value::UserStatusMuteAction::default();
+            action.muted = Some(false);
+            live.chat_store
+                .handler()
+                .handle_event(Arc::new(Event::UserStatusMuteUpdate(
+                    UserStatusMuteUpdate::builder()
+                        .jid(author)
+                        .muted(false)
+                        .timestamp(now)
+                        .maybe_action_timestamp(Some(now))
+                        .action(Box::new(action))
+                        .from_full_sync(false)
+                        .build(),
+                )));
+            live.chat_store.flush().await.map_err(|e| e.to_string())
+        })
+    }
+
     /// Archive or unarchive a conversation.
     pub fn archive_chat(&self, chat_jid: String, archive: bool) -> Task<Result<(), String>> {
         let session = self.session.clone();
@@ -688,6 +750,61 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            if chat.is_newsletter() {
+                // Deleting a channel has to unfollow it as well: the app-state
+                // delete alone hides the chat while the server keeps the
+                // subscription, so the channel sync would recreate the row.
+                // If leaving fails, only continue when the server already says
+                // this account is not subscribed.
+                if let Err(leave_error) = live.client.newsletter().leave(&chat).await {
+                    let still_subscribed = match live.client.newsletter().get_metadata(&chat).await
+                    {
+                        Ok(meta) => super::ops::channel_is_subscribed(meta.role.as_ref()),
+                        Err(_) => true,
+                    };
+                    if still_subscribed {
+                        return Err(leave_error.to_string());
+                    }
+                }
+            }
+            if chat.is_group() {
+                // Bound the phone patch and our local copy to the same
+                // snapshot. Locally generated notices have no wire key.
+                let now = wacore::time::now_utc();
+                let recent = live
+                    .chat_store
+                    .messages(&chat, None, 32)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let boundary = recent
+                    .iter()
+                    .find(|m| m.group_membership.is_none())
+                    .map_or(now.timestamp(), |m| m.timestamp.timestamp());
+                let keys = recent
+                    .into_iter()
+                    .filter(|m| m.timestamp.timestamp() == boundary && m.group_membership.is_none())
+                    .map(|m| (m.id, m.from_me, Some(m.sender_jid.to_string())))
+                    .collect();
+                let range = super::read_message_range(&chat, (boundary, keys));
+                live.client
+                    .chat_actions()
+                    .delete_chat(&chat, true, Some(range.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut action = wa::sync_action_value::DeleteChatAction::default();
+                action.message_range = MessageField::some(range);
+                let update = wacore::types::events::DeleteChatUpdate::builder()
+                    .jid(chat)
+                    .delete_media(true)
+                    .timestamp(now)
+                    .action(Box::new(action))
+                    .from_full_sync(false)
+                    .build();
+                live.chat_store
+                    .handler()
+                    .handle_event(Arc::new(Event::DeleteChatUpdate(update)));
+                return live.chat_store.flush().await.map_err(|e| e.to_string());
+            }
             live.client
                 .chat_actions()
                 .delete_chat(&chat, true, None)

@@ -77,12 +77,19 @@ xattr -dr com.apple.quarantine velo velod velo-cli
 
 ## Build
 
-Stable Rust. On Linux you also need the ALSA, X11/Wayland and fontconfig
+Stable Rust, a C++ compiler and CMake, which build the voice typing engine
+(Visual Studio's C++ workload and Xcode's command line tools with CMake
+cover it). On Linux you also need the ALSA, X11/Wayland and fontconfig
 development packages:
 
 ```bash
-sudo apt install libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+# Ubuntu / Debian
+sudo apt install cmake libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
   libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev
+
+# Arch Linux (also needs clang/cmake/lld/pkgconf/protobuf for native crates & linker)
+sudo pacman -S --needed alsa-lib libxkbcommon libxkbcommon-x11 \
+  wayland libxcb fontconfig freetype2 clang cmake lld pkgconf protobuf
 
 # All three, because the window and the CLI start the daemon beside themselves.
 cargo build --release --bin velo --bin velod --bin velo-cli

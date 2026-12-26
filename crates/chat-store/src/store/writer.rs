@@ -39,6 +39,7 @@ const BATCH_MAX: usize = 128;
 /// Chats/contacts touched by a batch, accumulated for post-commit invalidation.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeSet {
+    pub(crate) removed_chats: BTreeSet<String>,
     pub(crate) chats: bool,
     pub(crate) contacts: bool,
     pub(crate) message_chats: BTreeSet<String>,
@@ -428,6 +429,9 @@ fn is_commit_barrier_error(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 fn emit_changes(changes: &broadcast::Sender<StoreChange>, cs: ChangeSet) {
+    for jid in cs.removed_chats {
+        let _ = changes.send(StoreChange::ChatRemoved { jid });
+    }
     if cs.chats {
         let _ = changes.send(StoreChange::Chats);
     }
@@ -725,8 +729,103 @@ fn apply_writer_msg(
             }
             Ok(())
         }
+        WriterMsg::StatusMuteSnapshot(begin) => {
+            use schema::status_mutes::dsl;
+            if *begin {
+                // A snapshot replay is about to re-send every mute the
+                // server still holds. Everything stored starts unseen; the
+                // events it sends mark their rows again, and the closing
+                // half turns what it did not send back into an unmute
+                // tombstone — which is how an unmute that produced no event
+                // at all lands.
+                diesel::update(dsl::status_mutes.filter(dsl::device_id.eq(device_id)))
+                    .set(dsl::in_snapshot.eq(0))
+                    .execute(conn)?;
+            } else {
+                let removed = diesel::update(
+                    dsl::status_mutes
+                        .filter(dsl::device_id.eq(device_id))
+                        .filter(dsl::in_snapshot.eq(0))
+                        .filter(dsl::muted.ne(0)),
+                )
+                .set((
+                    dsl::muted.eq(0),
+                    dsl::decided_at_ms.eq(wacore::time::now_utc().timestamp_millis()),
+                    dsl::in_snapshot.eq(1),
+                ))
+                .execute(conn)?;
+                // Unmute tombstones are decisions too: they are kept, and
+                // older mutes replaying over them stay ignored.
+                diesel::update(
+                    dsl::status_mutes
+                        .filter(dsl::device_id.eq(device_id))
+                        .filter(dsl::in_snapshot.eq(0)),
+                )
+                .set(dsl::in_snapshot.eq(1))
+                .execute(conn)?;
+                if removed > 0 {
+                    cs.message_chats.insert("status@broadcast".to_string());
+                }
+            }
+            Ok(())
+        }
         WriterMsg::ChatNames(names) => {
             crate::store::chat_names::apply_chat_names(conn, device_id, names, cs)
+        }
+        WriterMsg::GroupJoined(group, at_ms) => {
+            use schema::chats::dsl;
+            let jid = group.to_string();
+            cs.removed_chats.remove(&jid);
+            crate::store::chat_rows::ensure_preference_chat(conn, device_id, &jid)?;
+            let row = crate::store::chat_rows::chat_row(device_id, &jid);
+            diesel::update(row.filter(dsl::last_message_ts.le(*at_ms)))
+                .set((dsl::last_message_ts.eq(*at_ms), dsl::archived.eq(false)))
+                .execute(conn)?;
+            cs.message_chats.insert(jid);
+            Ok(())
+        }
+        WriterMsg::EnsureChat(chat) | WriterMsg::RestoreChannel(chat) => {
+            if matches!(msg, WriterMsg::RestoreChannel(_)) && chat.is_newsletter() {
+                cs.removed_chats.remove(&chat.to_string());
+                use schema::pruned_channels::dsl;
+                let key = dsl::device_id
+                    .eq(device_id)
+                    .and(dsl::jid.eq(chat.to_string()));
+                diesel::delete(dsl::pruned_channels.filter(key)).execute(conn)?;
+            }
+            let chat = route_chat(conn, device_id, chat.to_string(), cs)?;
+            if crate::store::chat_rows::ensure_preference_chat(conn, device_id, &chat)? {
+                if matches!(msg, WriterMsg::RestoreChannel(_)) {
+                    cs.chats = true;
+                }
+                cs.message_chats.insert(chat);
+            }
+            Ok(())
+        }
+        WriterMsg::PruneNewsletterChats(jids) => {
+            use schema::chats::dsl;
+            for jid in jids {
+                if !jid.ends_with("@newsletter") {
+                    continue;
+                }
+                use schema::pruned_channels::dsl as pruned;
+                diesel::insert_into(pruned::pruned_channels)
+                    .values((
+                        pruned::device_id.eq(device_id),
+                        pruned::jid.eq(jid.as_str()),
+                    ))
+                    .on_conflict_do_nothing()
+                    .execute(conn)?;
+                crate::store::chat_rows::delete_chat_rows(conn, device_id, jid, true, None)?;
+                cs.removed_chats.insert(jid.clone());
+                diesel::delete(
+                    dsl::chats.filter(dsl::device_id.eq(device_id).and(dsl::jid.eq(jid.as_str()))),
+                )
+                .execute(conn)?;
+                cs.chats = true;
+                cs.message_chats.insert(jid.clone());
+            }
+            Ok(())
         }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
@@ -782,6 +881,38 @@ fn apply_writer_msg(
             )
             .set(schema::messages::status.eq(wa::web_message_info::Status::READ as i32))
             .execute(conn)?;
+            // A watched update is the row's own ack, and the chat's badge is
+            // derived from rows: recount it here so the number moves in the
+            // same breath as the ring. Unconditional because a receipt
+            // replayed at launch can name rows that are already Read, and that
+            // replay is the only thing that heals a counter stranded by a
+            // build that wrote the ack without recounting.
+            crate::store::read_state::recount_unread(conn, device_id, &chat_str, cs)?;
+            // A view can name an update this store has not inserted yet: the
+            // phone's receipt is replayed at launch, before history, and a
+            // page can bring rows after the window already drew them. Kept as
+            // pending evidence so the row is marked watched when it lands;
+            // the batch consumes or prunes it.
+            let now = wacore::time::now_utc().timestamp_millis();
+            for id in msg_ids.as_slice() {
+                let stored =
+                    diesel::select(diesel::dsl::exists(message_row(device_id, &chat_str, id)))
+                        .get_result::<bool>(conn)?;
+                if stored {
+                    continue;
+                }
+                super::offline_receipts::retain(
+                    conn,
+                    device_id,
+                    &chat_str,
+                    id,
+                    "",
+                    wa::web_message_info::Status::READ as i32,
+                    now,
+                )?;
+                cs.retained_offline_receipts = true;
+                cs.pending_receipt_chats.insert(chat_str.clone());
+            }
             // Same rule as every other write here: an invalidation is a claim
             // that something changed, and re-watching an update changes
             // nothing.

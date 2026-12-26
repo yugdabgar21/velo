@@ -533,9 +533,11 @@ fn selection_quad_bounds(
             if segment_width <= Pixels::ZERO {
                 continue;
             }
+            let segment_left =
+                bounds.left() + line.row_offset(segment_ix, layout.align(), bounds.size.width);
             let segment_bounds = Bounds::from_corners(
-                Point::new(bounds.left(), segment_top),
-                Point::new(bounds.left() + segment_width, segment_top + line_height),
+                Point::new(segment_left, segment_top),
+                Point::new(segment_left + segment_width, segment_top + line_height),
             );
             fragments.extend(selection_glyph_bounds(
                 &visual_glyphs,
@@ -955,7 +957,17 @@ impl Element for SelectableRichText {
             }
             TextSelection::end(window, cx);
             cx.stop_propagation();
-            cx.open_url(&targets[link_ix]);
+            let target = &targets[link_ix];
+            if velo_core::parse_whatsapp_invite(target).is_some() {
+                window.dispatch_action(
+                    Box::new(crate::app::OpenMessageLink {
+                        url: target.clone(),
+                    }),
+                    cx,
+                );
+            } else {
+                cx.open_url(target);
+            }
         });
     }
 }

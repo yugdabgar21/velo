@@ -217,6 +217,10 @@ impl WhatsAppApp {
             .entry(destination.id())
             .or_insert(None);
         self.destination = destination;
+        self.member_search = None;
+        self.group_panel = None;
+        self.contact_info_open = false;
+        self.shared_files_open = false;
         // The status feed has no conversation view to request a timeline.
         // Load its first bounded page when it becomes visible, including when
         // an oversized initial snapshot reduced the history budget.
@@ -224,6 +228,10 @@ impl WhatsAppApp {
             self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
             // The rings show people's photos; ask for the ones not yet here.
             self.demand_status_avatars();
+        }
+        if destination == Destination::Channels {
+            self.ensure_channel_follow_input(window, cx);
+            self.refresh_channels(cx);
         }
         self.search
             .update(cx, |search, cx| search.clear_list_query(window, cx));
@@ -380,6 +388,25 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    /// Open or close the list of muted contacts' updates.
+    ///
+    /// A display state, not a stored one: the mute is what is durable, and the
+    /// list starts closed every time the window opens for the same reason the
+    /// mute exists.
+    pub fn toggle_muted_status(&mut self, cx: &mut Context<Self>) {
+        self.status_muted_expanded = !self.status_muted_expanded;
+        cx.notify();
+    }
+
+    /// Stop hiding one contact's updates, on the server so the phone follows.
+    ///
+    /// The mute is app state every device is sent again on each sync, so the
+    /// only way out of it is a real mutation; the row this is called from is
+    /// in the muted list, which is the one place that can offer it.
+    pub fn unmute_status_author(&mut self, jid: String, cx: &mut Context<Self>) {
+        self.run_chat_action(jid, velo_ipc::ChatAction::UnmuteStatus, cx);
+    }
+
     /// Move within the open author's run.
     pub fn step_status(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(author) = self.status_pane.author().map(str::to_string) else {
@@ -528,11 +555,11 @@ impl WhatsAppApp {
 
     /// Mark the update currently on screen as watched.
     ///
-    /// Locally, and only the one being looked at. WhatsApp's own read receipt
-    /// for a status is a privacy setting the library does not expose, so this
-    /// is the honest half of it: the ring stops claiming there is something
-    /// new *here*, and nothing is told to anyone. A store reload resets it,
-    /// which is the right way round — the store is what actually knows.
+    /// Locally, and only the one being looked at. The daemon records it
+    /// durably and sends the status read receipt, so the author learns too;
+    /// what this side answers at once is the ring, which stops claiming there
+    /// is something new *here*. A store reload resets the local claim, which
+    /// is the right way round — the store is what actually knows.
     fn mark_shown_status_seen(&mut self) {
         let Some(author_jid) = self.status_pane.author().map(str::to_string) else {
             return;
@@ -679,15 +706,15 @@ impl WhatsAppApp {
         if self.is_downloading(&message_id) {
             return;
         }
-        let Some(downloadable) = media.downloadable else {
-            log::debug!("the update on screen offers no way to fetch it");
-            return;
-        };
         // Whether the bytes are here is the *image's* question. A picture
         // that has arrived is drawn and there is nothing else to do.
         let needs_bytes = media.data.is_empty() || media.data_is_preview;
         match media.media_type {
             MediaType::Image if needs_bytes => {
+                let Some(downloadable) = media.downloadable else {
+                    log::debug!("the update on screen offers no way to fetch it");
+                    return;
+                };
                 self.download_image(STATUS_BROADCAST_JID.into(), message_id, downloadable, cx)
             }
             MediaType::Image => {}
@@ -696,7 +723,7 @@ impl WhatsAppApp {
             // decoding either way, and the frames it produces are what the
             // pane draws. Skipping it once the bytes were here left a watched
             // video reopening on its poster frame with nothing to start it.
-            MediaType::Video => self.toggle_video(message_id, downloadable, cx),
+            MediaType::Video => self.toggle_video(message_id, media.downloadable, cx),
             other => log::debug!("a status update of type {other:?} has nothing to show"),
         }
     }

@@ -13,6 +13,7 @@ use gpui::SharedString;
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use velo_core::ParticipantChange;
 use velo_ipc::ChatAction;
 
 /// Velo Labs: pin a chat in Velo only, beyond WhatsApp's three.
@@ -69,6 +70,14 @@ pub struct MarkChatUnread {
     pub unread: bool,
 }
 
+/// Leave the open chat, as Escape does. Named in the menu because a chat left
+/// open goes on marking what arrives as read.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = chat, no_json)]
+pub struct CloseChat {
+    pub jid: SharedString,
+}
+
 /// Ask to clear a chat's messages. Confirmed before anything is sent.
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = chat, no_json)]
@@ -87,13 +96,24 @@ pub struct DeleteChat {
 pub const MUTE_EIGHT_HOURS: u64 = 8 * 60 * 60;
 pub const MUTE_ONE_WEEK: u64 = 7 * 24 * 60 * 60;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum Irreversible {
     Clear,
     Delete,
+    Group {
+        actor: String,
+        command: velo_core::GroupCommand,
+        subject: String,
+    },
+    Member {
+        actor: String,
+        participant: String,
+        label: String,
+        change: ParticipantChange,
+    },
 }
 
-/// A clear or delete waiting on the user's word.
+/// A chat or membership change awaiting confirmation.
 pub(super) struct ChatConfirmation {
     pub jid: String,
     pub name: String,
@@ -132,7 +152,7 @@ impl WhatsAppApp {
                 cx,
             );
         }))
-        .on_action(cx.listener(|app, action: &HideChat, _window, cx| {
+        .on_action(cx.listener(|app, action: &HideChat, window, cx| {
             let jid = action.jid.to_string();
             app.change_labs(
                 move |labs| {
@@ -142,6 +162,12 @@ impl WhatsAppApp {
                 },
                 cx,
             );
+            if !crate::labs::current().is_hidden(&action.jid) {
+                return;
+            }
+            if app.selected_chat.as_deref() == Some(action.jid.as_ref()) {
+                app.close_chat(window, cx);
+            }
             app.notify_user(
                 "Chat hidden. Show it again from Settings → Velo Labs.",
                 notices::Tone::Info,
@@ -170,6 +196,13 @@ impl WhatsAppApp {
                 app.mark_chat_read_from_menu(jid, through, cx);
             }
         }))
+        .on_action(cx.listener(|app, action: &CloseChat, window, cx| {
+            // Named, so a menu left up while the selection moved cannot close
+            // the chat that took its place.
+            if app.selected_chat.as_deref() == Some(action.jid.as_ref()) {
+                app.close_chat(window, cx);
+            }
+        }))
         .on_action(cx.listener(|app, action: &ClearChat, _window, cx| {
             app.begin_chat_confirmation(&action.jid, Irreversible::Clear, cx);
         }))
@@ -195,7 +228,12 @@ impl WhatsAppApp {
         cx.notify();
     }
 
-    fn begin_chat_confirmation(&mut self, jid: &str, kind: Irreversible, cx: &mut Context<Self>) {
+    pub(super) fn begin_chat_confirmation(
+        &mut self,
+        jid: &str,
+        kind: Irreversible,
+        cx: &mut Context<Self>,
+    ) {
         if self.chat_confirmation.is_some() || self.delete_confirmation.is_some() {
             return;
         }
@@ -216,6 +254,49 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    pub(crate) fn begin_member_change(
+        &mut self,
+        group: &str,
+        participant: &str,
+        label: &str,
+        change: ParticipantChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(actor) = self.group_members(group).and_then(|r| r.admin_actor()) else {
+            return;
+        };
+        if !self.can_change_member(group, actor, participant, change) {
+            return;
+        }
+        self.begin_chat_confirmation(
+            group,
+            Irreversible::Member {
+                actor: actor.to_owned(),
+                participant: participant.to_owned(),
+                label: label.to_owned(),
+                change,
+            },
+            cx,
+        );
+    }
+
+    fn can_change_member(
+        &self,
+        group: &str,
+        actor: &str,
+        participant: &str,
+        change: ParticipantChange,
+    ) -> bool {
+        self.is_connected()
+            && self.selected_chat.as_deref() == Some(group)
+            && self.member_search.is_some()
+            && self.contact_info_open
+            && !self.loading_members(group)
+            && self
+                .group_members(group)
+                .is_some_and(|r| r.permits_change(actor, participant, change))
+    }
+
     pub(super) fn cancel_chat_confirmation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.chat_confirmation.take().is_some() {
             cx.notify();
@@ -232,12 +313,38 @@ impl WhatsAppApp {
         let action = match confirmation.kind {
             Irreversible::Clear => ChatAction::Clear,
             Irreversible::Delete => ChatAction::Delete,
+            Irreversible::Group { actor, command, .. } => {
+                self.dispatch_group_command(confirmation.jid, actor, command, cx);
+                cx.notify();
+                return;
+            }
+            Irreversible::Member {
+                actor,
+                participant,
+                change,
+                ..
+            } => {
+                if !self.can_change_member(&confirmation.jid, &actor, &participant, change) {
+                    self.notify_user(
+                        crate::tr!(MembershipUnconfirmed),
+                        notices::Tone::Problem,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                ChatAction::ManageMember {
+                    actor,
+                    participant,
+                    change,
+                }
+            }
         };
         self.run_chat_action(confirmation.jid, action, cx);
         cx.notify();
     }
 
-    pub(super) fn run_chat_action(
+    pub(crate) fn run_chat_action(
         &mut self,
         jid: String,
         action: ChatAction,
@@ -251,21 +358,55 @@ impl WhatsAppApp {
             );
             return;
         };
+        let write = matches!(action, ChatAction::ManageMember { .. }).then(|| {
+            let token = Arc::new(());
+            self.member_writes.insert(jid.clone(), token.clone());
+            token
+        });
         let answer = client.chat_action(jid.clone(), action.clone());
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let result = answer.await;
-            let _ = entity.update(cx, |app, cx| match result {
-                Ok(Ok(())) => app.apply_chat_action(&jid, &action, cx),
-                Ok(Err(failure)) => app.notify_user(
-                    format!("{} {failure}", chat_action_failed(&action)),
-                    notices::Tone::Problem,
-                    cx,
-                ),
-                Err(_) => app.notify_user(
-                    "Velo lost its connection before WhatsApp answered.",
-                    notices::Tone::Problem,
-                    cx,
-                ),
+            let _ = entity.update(cx, |app, cx| {
+                if let Some(token) = write {
+                    if !app
+                        .member_writes
+                        .get(&jid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &token))
+                    {
+                        return;
+                    }
+                    app.member_writes.remove(&jid);
+                    // A lost reply may still have applied remotely. Never replay.
+                    // Strip cached authority until fresh metadata comes back.
+                    if let Some(roster) = app.group_rosters.get_mut(&jid) {
+                        roster.details = None;
+                    }
+                    app.request_group_members(&jid);
+                    if matches!(result, Ok(Ok(()))) {
+                        app.notify_user(crate::tr!(MembershipSuccess), notices::Tone::Info, cx);
+                    } else {
+                        app.notify_user(
+                            crate::tr!(MembershipUnconfirmed),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(())) => app.apply_chat_action(&jid, &action, cx),
+                    Ok(Err(failure)) => app.notify_user(
+                        format!("{} {failure}", chat_action_failed(&action)),
+                        notices::Tone::Problem,
+                        cx,
+                    ),
+                    Err(_) => app.notify_user(
+                        "Velo lost its connection before WhatsApp answered.",
+                        notices::Tone::Problem,
+                        cx,
+                    ),
+                }
             });
         })
         .detach();
@@ -278,6 +419,8 @@ impl WhatsAppApp {
             ChatAction::Delete => {
                 if self.selected_chat.as_deref() == Some(jid) {
                     self.selected_chat = None;
+                    self.member_search = None;
+                    self.group_panel = None;
                     self.contact_info_open = false;
                     self.shared_files_open = false;
                 }
@@ -299,11 +442,14 @@ impl WhatsAppApp {
                         }
                         ChatAction::Archive(archive) => chat.archived = *archive,
                         ChatAction::MarkUnread => chat.manually_unread = true,
+                        ChatAction::UnmuteStatus => {}
                         ChatAction::Clear => {
                             chat.messages.clear();
                             chat.last_message = None;
                         }
-                        ChatAction::Delete => {}
+                        ChatAction::Delete
+                        | ChatAction::ManageMember { .. }
+                        | ChatAction::Group { .. } => {}
                     }
                 }
                 if matches!(other, ChatAction::Clear) {
@@ -347,6 +493,9 @@ fn chat_action_failed(action: &ChatAction) -> &'static str {
         ChatAction::MarkUnread => "Couldn't mark this chat unread.",
         ChatAction::Clear => "Couldn't clear this chat.",
         ChatAction::Delete => "Couldn't delete this chat.",
+        ChatAction::ManageMember { .. } => crate::tr!(MembershipUnconfirmed),
+        ChatAction::Group { .. } => crate::tr!(GroupOperationFailed),
+        ChatAction::UnmuteStatus => "Couldn't unmute this contact's status updates.",
     }
 }
 
@@ -357,7 +506,31 @@ pub(super) fn render_chat_confirmation(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = cx.product().metrics;
-    let (title, body, confirm) = match confirmation.kind {
+    let (title, body, confirm) = match &confirmation.kind {
+        Irreversible::Group {
+            command, subject, ..
+        } => super::group_actions::confirmation(command, &confirmation.name, subject),
+        Irreversible::Member { label, change, .. } => {
+            let action = crate::views::contact_info::change_label(*change);
+            (
+                match change {
+                    ParticipantChange::Add => {
+                        crate::tr!(confirm_add_member, label, confirmation.name)
+                    }
+                    ParticipantChange::Remove => {
+                        crate::tr!(confirm_remove_member, label, confirmation.name)
+                    }
+                    ParticipantChange::Promote => {
+                        crate::tr!(confirm_promote_member, label, confirmation.name)
+                    }
+                    ParticipantChange::Demote => {
+                        crate::tr!(confirm_demote_member, label, confirmation.name)
+                    }
+                },
+                crate::tr!(MembershipConfirm),
+                action,
+            )
+        }
         Irreversible::Delete => (
             format!("Delete chat with {}?", confirmation.name),
             if confirmation.is_group {
@@ -560,6 +733,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn member_changes_wait_for_confirmation_and_recheck_roles(cx: &mut gpui::TestAppContext) {
+        let (mut cx, app) = fixture(cx);
+        let jid = "123@g.us";
+        let target = "2@lid";
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut chat = Chat::new(jid.into());
+                chat.is_group = true;
+                chat.name = "Test group".into();
+                app.chats.push(Arc::new(chat));
+                app.invalidate_chat_cache();
+                app.selected_chat = Some(jid.into());
+                app.contact_info_open = true;
+                app.group_rosters.insert(
+                    jid.into(),
+                    velo_core::GroupRoster {
+                        jid: jid.into(),
+                        members: vec![
+                            velo_core::GroupMember {
+                                jid: "1@lid".into(),
+                                name: None,
+                                phone: None,
+                                is_admin: true,
+                                is_self: true,
+                            },
+                            velo_core::GroupMember {
+                                jid: target.into(),
+                                name: Some("Sample".into()),
+                                phone: None,
+                                is_admin: false,
+                                is_self: false,
+                            },
+                        ],
+                        posting_blocked: None,
+                        details: Some(Box::new(velo_core::GroupSummary {
+                            description: None,
+                            locked: false,
+                            announce_only: false,
+                            protected_members: Vec::new(),
+                        })),
+                        posting_known: true,
+                    },
+                );
+                app.show_members(window, cx);
+                app.begin_member_change(jid, target, "Sample", ParticipantChange::Remove, cx);
+                assert!(app.cancel_chat_confirmation(cx));
+                assert_eq!(app.group_members(jid).unwrap().members.len(), 2);
+                app.begin_member_change(jid, target, "Sample", ParticipantChange::Promote, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("chat-confirm-modal").is_some());
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.group_rosters.get_mut(jid).unwrap().members[0].is_admin = false;
+                assert!(!app.can_change_member(jid, "1@lid", target, ParticipantChange::Promote));
+                app.confirm_chat_action(cx);
+                assert!(app.chat_confirmation.is_none());
+                assert!(app.member_writes.is_empty());
+                assert!(!app.group_members(jid).unwrap().members[1].is_admin);
+            })
+        });
+    }
+
+    #[gpui::test]
     fn deleting_a_chat_asks_first_and_cancel_keeps_it(cx: &mut gpui::TestAppContext) {
         let (mut cx, app) = fixture(cx);
         cx.update(|window, cx| {
@@ -585,6 +824,26 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("chat-confirm-modal").is_none());
+    }
+
+    #[gpui::test]
+    fn close_chat_leaves_the_named_chat_and_no_other(cx: &mut gpui::TestAppContext) {
+        let (mut cx, app) = fixture(cx);
+        let jid = "peer@example.invalid";
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.select_chat(jid.into(), ChatOpen::ToCompose, window, cx);
+            });
+        });
+        for (named, left_open) in [("other@example.invalid", Some(jid)), (jid, None)] {
+            cx.update(|window, cx| {
+                window.dispatch_action(Box::new(CloseChat { jid: named.into() }), cx);
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(app.read(cx).selected_chat_jid().as_deref(), left_open);
+            });
+        }
     }
 
     #[gpui::test]

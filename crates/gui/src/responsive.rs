@@ -79,6 +79,7 @@ pub struct ResponsiveLayout {
     sidebar_preference_rem: Option<f32>,
     show_details: bool,
     rail_expanded: bool,
+    rail_fraction: f32,
 }
 
 impl ResponsiveLayout {
@@ -100,12 +101,19 @@ impl ResponsiveLayout {
             sidebar_preference_rem: None,
             show_details: false,
             rail_expanded: false,
+            rail_fraction: 0.,
         }
     }
 
     /// The side rail is expanded, labels and all.
     pub fn with_rail(mut self, expanded: bool) -> Self {
         self.rail_expanded = expanded;
+        self.rail_fraction = if expanded { 1. } else { 0. };
+        self
+    }
+
+    pub fn with_rail_fraction(mut self, fraction: f32) -> Self {
+        self.rail_fraction = fraction.clamp(0., 1.);
         self
     }
 
@@ -223,10 +231,9 @@ impl ResponsiveLayout {
     pub fn rail_width(&self) -> Pixels {
         if self.is_mobile() {
             Pixels::ZERO
-        } else if self.rail_expanded {
-            self.metrics.rail_expanded_width()
         } else {
-            self.metrics.rail_target() + self.metrics.space_lg()
+            let compact = self.metrics.rail_target() + self.metrics.space_lg();
+            compact + (self.metrics.rail_expanded_width() - compact) * self.rail_fraction
         }
     }
 
@@ -297,6 +304,16 @@ impl ResponsiveLayout {
                 .min(self.metrics.media_max_size_compact()),
         };
         f32::from(upper.min(self.max_bubble_width()))
+    }
+
+    /// Inline video uses the conversation bubble, not the smaller photo tile.
+    ///
+    /// Photos stay at [`Self::max_media_size`]. A clip is the message, so it
+    /// may grow to the padded bubble as long as that still fits the chat.
+    pub fn max_video_size(&self) -> f32 {
+        let padded = (self.max_bubble_width() - self.metrics.bubble_padding_x() * 2.0)
+            .max(gpui::Pixels::ZERO);
+        f32::from(padded).max(self.max_media_size())
     }
 
     /// A fixed sticker canvas, capped to the space beside the hover actions.
@@ -396,6 +413,34 @@ mod sticker_tests {
     use gpui::{px, size};
 
     #[test]
+    fn intermediate_rail_width_is_used_for_wrapping_and_sidebar_constraints() {
+        for width in [880., 1140., 1440.] {
+            let base = ResponsiveLayout::new(
+                size(px(width), px(704.)),
+                MobilePanel::Chat,
+                Metrics::default(),
+            );
+            for expanded in [true, false] {
+                for fraction in [0., 0.2, 0.5, 0.85, 1.] {
+                    let layout = base.with_rail(expanded).with_rail_fraction(fraction);
+                    let occupied = layout.sidebar_width()
+                        + layout.rail_width()
+                        + px(layout.message_list_width())
+                        + layout.padding() * 2.
+                        + layout.gap();
+                    assert!((f32::from(occupied) - width).abs() < 0.01);
+                    assert_eq!(
+                        layout.rail_width(),
+                        base.with_rail(!expanded)
+                            .with_rail_fraction(fraction)
+                            .rail_width()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn snapped_layout_preserves_the_conversation_and_hides_details_before_it_clips() {
         let metrics = Metrics::default();
         let wide = ResponsiveLayout::new(size(px(1440.0), px(850.0)), MobilePanel::Chat, metrics)
@@ -422,6 +467,17 @@ mod sticker_tests {
         assert!(!narrow.show_sidebar());
         assert_eq!(narrow.chat_area_width(), 320.0);
         assert!(narrow.max_media_size() <= narrow.message_list_width());
+        assert!(narrow.max_video_size() >= narrow.max_media_size());
+        assert!(narrow.max_video_size() <= f32::from(narrow.max_bubble_width()));
+    }
+
+    #[test]
+    fn inline_video_uses_the_bubble_and_stays_inside_the_chat() {
+        let metrics = Metrics::new(16.0, Density::Comfortable);
+        let wide = ResponsiveLayout::new(size(px(1400.0), px(900.0)), MobilePanel::Chat, metrics);
+        assert!(wide.max_video_size() > wide.max_media_size());
+        assert!(wide.max_video_size() <= f32::from(wide.max_bubble_width()));
+        assert!(wide.max_video_size() <= wide.message_list_width());
     }
 
     #[test]
@@ -431,7 +487,7 @@ mod sticker_tests {
                 let metrics = Metrics::new(rem, density);
                 let wide =
                     ResponsiveLayout::new(size(px(2400.0), px(1600.0)), MobilePanel::Chat, metrics);
-                assert_eq!(wide.sticker_size(), 300.0 * rem / 16.0);
+                assert_eq!(wide.sticker_size(), 160.0 * rem / 16.0);
                 for width in [280.0, 400.0, 600.0, 700.0, 900.0, 1200.0] {
                     let layout = ResponsiveLayout::new(
                         size(px(width), px(800.0)),

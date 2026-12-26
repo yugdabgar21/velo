@@ -3,7 +3,65 @@
 Every release, newest first. The full notes, with downloads, are on the
 [releases page](https://github.com/Ruchin-Audichya/velo/releases).
 
-## 1.5.2 (unreleased)
+## Unreleased
+
+- Voice typing. Press the new icon beside the message box and speak, and your words appear as you say them. Press Enter to finish, read it over, then send. Escape takes the words back.
+- Your voice is turned into text on your own computer and is not sent anywhere. The first use downloads a voice model of about 560 MB. Pick your language there or in Settings → Audio & video, where you can also remove the model.
+- Voice typing uses up to about 1 GB of memory while you speak, half of which your system can take back when it needs it, and none when you don't. On Intel and AMD it needs a processor from about 2015 or later.
+- On Windows, Velo starts on a PC that has never had Microsoft's Visual C++ runtime installed. Before, it stopped with "VCRUNTIME140.dll was not found".
+
+## 1.7.2
+
+- In a call, a brief audio glitch no longer switches your microphone off for the rest of the call. The other person kept talking but couldn't hear you. If a headset is unplugged, Velo moves to another device and the call carries on.
+- New call screen. Camera, microphone, speaker and end call sit in one row, in voice and video calls. Choose your microphone and speaker while it rings or during the call, and test the speaker from the same menu.
+- Bars show what your microphone picks up. If it stays silent, Velo tells you the other person can't hear you and offers another microphone.
+- Arabic, Hebrew and other right-to-left messages read in the right order, including long messages, numbers, links and messages mixed with English. Thanks to @martinwassimx and @eueuz for reporting it. (#28, #33, #34)
+- Mention people in a group as you type @, or everyone with @all. Mentions reach people as real WhatsApp mentions. Thanks to @yugdabgar21. (#35)
+- Open WhatsApp group and channel invite links in Velo, and see groups and channels you join or leave on your phone. Thanks to @yugdabgar21. (#29)
+- Channels you follow stay in the sidebar when WhatsApp briefly answers with an empty list.
+- A voice note no longer stops at a brief audio glitch.
+
+## 1.7.1
+
+- People you haven't saved show their phone number instead of "Unknown contact" or "Unknown member" in chats, replies, member lists and message info. A number WhatsApp hides from you stays hidden. (#26)
+- Match your system's light or dark mode, with a theme you pick for each. Thanks to @Zureor. (#30)
+- Read and delivered ticks are easier to tell apart in every theme. Thanks to @yugdabgar21. (#22)
+- On macOS, the menu-bar icon responds to left and right clicks, and Velo opens in front of other apps. Thanks to @SVz. (#27)
+- Open a PDF in a native reader. Scroll, zoom, search, copy text, jump to a page with Ctrl+G or Command+G, and save a copy.
+- Pick from the full Unicode emoji set, including skin tones and flags. Search works in English, Hindi, Portuguese and Hinglish. The reaction picker uses the same list.
+- Open a chat on the unread divider, jump back with a count, mention someone in a group with @, and react from a chip on the message.
+- React from the message menu. Links stay in the message, with one keyboard-accessible actions button.
+- Play a video in the chat at a larger inline size. Pause, resume and replay reuse the file already downloaded.
+- Follow a channel with its `@newsletter` address, read subscriber count and description, and unfollow from Channel info. Channel posts show reaction totals. Discovery, drafts and scheduling stay unavailable because this client has no backend for them.
+
+## 1.7.0
+
+- Browse photos, videos and stickers by date in Gallery. Filter by chat, caption or file name and save from the tile.
+- Use the thumbnail strip or arrow keys to move between photos. Press F to hide the controls, scroll to zoom, drag to pan and press Escape to close.
+- Downloads shows file sizes, storage by category and progress for active saves. Pause save stops the local save. A shared download may continue in the background. Resume save requests the file again and can reuse cached data.
+- Select text across messages and choose Copy selection. New messages and reactions animate, and typing dots follow your motion settings.
+- Search chats as you type, try six new wallpapers and use the rounded composer.
+- Velo reuses message layouts when cached photos arrive and uses smaller textures for large JPEG previews. Opening a photo keeps its original resolution.
+
+## 1.6.1
+
+- Quitting from the tray closes the window. Status views and mute choices sync with your phone. Groups and channels wait for posting permission before showing the composer.
+- Choose from ten new offline wallpapers. Liquid Glass extends the artwork across the window while keeping controls readable. Theme, accent and wallpaper choices save immediately.
+- Record voice notes in a floating panel with a live waveform and nine voice options. The effect is applied when you send.
+- Hover over the microphone or select its arrow to change input devices during voice and video calls.
+- Copy documents from chat and paste them into apps that accept files. Windows can now put files and captions on the clipboard together.
+
+## 1.6.0
+
+- Added Liquid Glass and Liquid Clear in light and dark, Mirror Glass, Blue Tide and Golden Coast wallpapers, and independent message sizing. Windows desktop transparency depends on system effects. Plain wallpaper disables glass.
+- Added spring transitions for panels, messages and menus, with reduced motion support.
+- Stream large desktop documents up to 2 GB, including APK files. Track transfer stages and save to Downloads or another folder. Upload progress measures bytes read locally. Delivery is confirmed separately.
+- Find group members, review roles and manage supported group settings and invitations. Live group administration still needs a controlled account check.
+- Use Ctrl+O to attach a document and filter the command palette by chats, unread chats or actions.
+- Added a localized release card and daily update checks on Windows and Linux. Installation still requires confirmation.
+- Known limitations include incorrect ordering of some mixed-direction text on Windows, experimental calls and no automatic macOS installer.
+
+## 1.5.2
 
 ### Attachments
 

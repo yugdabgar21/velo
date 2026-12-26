@@ -7,6 +7,163 @@ use super::*;
 use gpui::AppContext as _;
 use velo_core::MediaType;
 
+type DocumentScope = (String, String, String);
+
+/// How many downloads may run before an automatic one has to wait.
+const MAX_AUTO_DOWNLOADS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestinationForFile {
+    Cache,
+    PreviewPdf,
+    Downloads,
+    QuietDownloads,
+    /// [`Self::Cache`] for a file nobody asked for by hand: a failure is
+    /// logged rather than said.
+    QuietCache,
+    SaveAs,
+    Clipboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilePhase {
+    Fetching,
+    Paused,
+    Saving,
+    Failed,
+}
+
+struct DocumentAttempt {
+    id: u64,
+    destination: DestinationForFile,
+    phase: FilePhase,
+    progress: Option<Entity<super::transfer_meter::Meter>>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// The destination belongs to one attempt. A failure retains only enough to
+/// retry explicitly. A later click can choose a different action.
+#[derive(Default)]
+pub(super) struct DocumentTransfers {
+    serial: u64,
+    rows: HashMap<DocumentScope, DocumentAttempt>,
+}
+
+impl DocumentTransfers {
+    pub(super) fn clear(&mut self) {
+        // Dropping the senders releases waiting receivers, also on logout.
+        self.rows.clear();
+    }
+
+    fn key(&self, scope: &DocumentScope) -> DocumentScope {
+        // Connected can precede identity hydration within the same account
+        // epoch. A reset clears every row before changing accounts.
+        if scope.0 != "|" && !self.rows.contains_key(scope) {
+            let initial = document_scope_key("|", &scope.1, &scope.2);
+            if self.rows.contains_key(&initial) {
+                return initial;
+            }
+        }
+        scope.clone()
+    }
+
+    fn begin(
+        &mut self,
+        scope: &DocumentScope,
+        destination: DestinationForFile,
+    ) -> Option<(u64, tokio::sync::oneshot::Receiver<()>)> {
+        let key = self.key(scope);
+        if self
+            .rows
+            .get(&key)
+            .is_some_and(|a| a.phase != FilePhase::Failed)
+        {
+            return None;
+        }
+        self.rows.remove(&key);
+        self.serial = self.serial.wrapping_add(1);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.rows.insert(
+            scope.clone(),
+            DocumentAttempt {
+                id: self.serial,
+                destination,
+                phase: FilePhase::Fetching,
+                progress: None,
+                cancel: Some(cancel),
+            },
+        );
+        Some((self.serial, cancelled))
+    }
+
+    fn saving(&mut self, scope: &DocumentScope, id: u64) -> bool {
+        let Some(row) = self
+            .rows
+            .get_mut(scope)
+            .filter(|a| a.id == id && a.phase == FilePhase::Fetching)
+        else {
+            return false;
+        };
+        row.progress = None;
+        row.phase = FilePhase::Saving;
+        row.cancel = None;
+        true
+    }
+
+    // Cancel only our waiter. Resume reattaches to the shared daemon
+    // download or reads its cache, with a fresh attempt id.
+    fn pause(&mut self, scope: &DocumentScope, id: u64) {
+        if let Some(row) = self.rows.get_mut(scope)
+            && row.id == id
+            && row.phase == FilePhase::Fetching
+            && let Some(cancel) = row.cancel.take()
+        {
+            row.phase = FilePhase::Paused;
+            row.progress = None;
+            let _ = cancel.send(());
+        }
+    }
+
+    fn dismiss(&mut self, scope: &DocumentScope, id: u64) -> Option<DestinationForFile> {
+        let row = self.rows.get(scope)?;
+        if row.id != id || row.phase == FilePhase::Saving {
+            return None;
+        }
+        let attempt = self.rows.remove(scope)?;
+        if let Some(cancel) = attempt.cancel {
+            let _ = cancel.send(());
+        }
+        matches!(attempt.phase, FilePhase::Failed | FilePhase::Paused)
+            .then_some(attempt.destination)
+    }
+
+    fn finish(&mut self, scope: &DocumentScope, id: u64, failed: bool) -> bool {
+        let Some(row) = self
+            .rows
+            .get_mut(scope)
+            .filter(|a| a.id == id && matches!(a.phase, FilePhase::Fetching | FilePhase::Saving))
+        else {
+            return false;
+        };
+        if failed {
+            row.progress = None;
+            row.phase = FilePhase::Failed;
+            row.cancel = None;
+        } else {
+            self.rows.remove(scope);
+        }
+        true
+    }
+}
+
+enum FileSource {
+    Bytes(Arc<Vec<u8>>),
+    Remote(
+        tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, Failure>>,
+        Option<Entity<super::transfer_meter::Meter>>,
+    ),
+}
+
 /// A voice note whose expensive preparation is running off the UI executor.
 ///
 /// The position and intent are captured here rather than read from
@@ -840,6 +997,7 @@ impl WhatsAppApp {
                     // Cache the downloaded audio and play it
                     let _ = entity.update(cx, |app, cx| {
                         app.finish_download(&msg_id);
+                        app.pump_auto_downloads(cx);
                         // Cache the audio data in the message so we don't need to download again
                         app.update_message_media_data(&msg_id, data.clone(), cx);
                         // Autoplay only if the user hasn't started other media
@@ -867,6 +1025,7 @@ impl WhatsAppApp {
                     );
                     let _ = entity.update(cx, |app, cx| {
                         app.finish_download(&msg_id);
+                        app.pump_auto_downloads(cx);
                         cx.notify();
                     });
                 }
@@ -876,6 +1035,26 @@ impl WhatsAppApp {
 
         cx.notify();
     }
+    /// Play a sound sticker's clip from the start, or stop it.
+    ///
+    /// Under a name of its own rather than the message's: the bytes that come
+    /// back must not replace the sticker's picture, and hearing one is not
+    /// listening to a voice note, so the sender is sent no played receipt.
+    pub fn play_sticker_sound(
+        &mut self,
+        message_id: &str,
+        sound: DownloadableMedia,
+        cx: &mut Context<Self>,
+    ) {
+        let clip = format!("{message_id}#sound");
+        if self.active_media.is_playing(&clip) {
+            self.stop_user_media();
+            cx.notify();
+            return;
+        }
+        self.toggle_audio_lazy(clip, sound, cx);
+    }
+
     /// Fetch the full image for a bubble whose eager download failed and left
     /// no thumbnail; mirrors the audio lazy-download path (no autoplay, the
     /// cached bytes just render).
@@ -935,6 +1114,7 @@ impl WhatsAppApp {
                 }
                 app.image_downloads_in_flight.remove(&message_id);
                 app.finish_download(&message_id);
+                app.pump_auto_downloads(cx);
                 if !user_initiated
                     && let Some(chat) = &chat_jid
                     && let Some(success) = app
@@ -1034,6 +1214,411 @@ impl WhatsAppApp {
         self.fetch_image(message_id, downloadable, false, Some(chat_jid), cx);
     }
 
+    fn is_document_transfer_active(&self, chat_jid: &str, message_id: &str) -> bool {
+        let scope = document_scope_key(&self.account_scope(), chat_jid, message_id);
+        self.document_transfers
+            .rows
+            .get(&self.document_transfers.key(&scope))
+            .is_some_and(|a| a.phase != FilePhase::Failed)
+    }
+
+    fn active_document_transfer_count(&self) -> usize {
+        self.document_transfers
+            .rows
+            .values()
+            .filter(|a| matches!(a.phase, FilePhase::Fetching | FilePhase::Saving))
+            .count()
+    }
+
+    /// The daemon runs downloads and sends out of one small pool and refuses
+    /// what does not fit. Catching up after a reconnect can bring hundreds of
+    /// files at once, so automatic ones take only a few places in it.
+    fn has_auto_download_slot(&self) -> bool {
+        self.downloads_in_flight.len() + self.active_document_transfer_count() < MAX_AUTO_DOWNLOADS
+    }
+
+    /// Start waiting arrivals while there is room. Called as downloads end.
+    fn pump_auto_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.auto_download_waiting.is_empty() {
+            return;
+        }
+        let labs = crate::labs::current();
+        self.auto_download_waiting
+            .retain(|(jid, _)| !labs.is_hidden(jid));
+        self.pump_auto_downloads_with(labs.auto_download, cx);
+    }
+
+    fn pump_auto_downloads_with(
+        &mut self,
+        auto: crate::labs::AutoDownload,
+        cx: &mut Context<Self>,
+    ) {
+        while self.has_auto_download_slot()
+            && let Some((jid, id)) = self.auto_download_waiting.shift_remove_index(0)
+        {
+            self.maybe_auto_download_with(jid, id, false, auto, cx);
+        }
+    }
+
+    fn record_auto_download_attempt(&mut self, chat_jid: &str, message_id: &str) -> bool {
+        let key = (chat_jid.to_string(), message_id.to_string());
+        if self.auto_download_attempts.contains(&key) {
+            return false;
+        }
+        if self.auto_download_attempts.len() >= 512 {
+            self.auto_download_attempts.shift_remove_index(0);
+        }
+        self.auto_download_attempts.insert(key);
+        true
+    }
+
+    /// Read-only check called from the virtual message list before scheduling a
+    /// deferred [`Self::maybe_auto_download_message`].
+    pub(crate) fn needs_auto_download(
+        &self,
+        chat_jid: &str,
+        message: &ChatMessage,
+        media: &velo_core::MediaContent,
+        auto: crate::labs::AutoDownload,
+    ) -> bool {
+        if !self.is_connected()
+            || self.client.is_none()
+            || self.visible_chat.as_deref() != Some(chat_jid)
+            || !auto.includes(&media.media_type)
+            || self.awaiting_cached_media(chat_jid, message)
+            || self.is_downloading(&message.id)
+            || self.is_document_transfer_active(chat_jid, &message.id)
+            || self
+                .auto_download_attempts
+                .iter()
+                .chain(&self.auto_download_waiting)
+                .any(|(jid, id)| jid == chat_jid && id == &message.id)
+        {
+            return false;
+        }
+        let downloadable = media.downloadable.as_ref().is_some_and(|d| !d.is_thumbnail);
+        match media.media_type {
+            MediaType::Image | MediaType::Sticker | MediaType::Audio => {
+                (media.data_is_preview || media.data.is_empty()) && downloadable
+            }
+            MediaType::Video => {
+                !self.video_players.contains_key(&message.id)
+                    && !self.saved_documents.contains_key(&document_scope_key(
+                        &self.account_scope(),
+                        chat_jid,
+                        &message.id,
+                    ))
+                    && downloadable
+            }
+            MediaType::Document => {
+                !self.saved_documents.contains_key(&document_scope_key(
+                    &self.account_scope(),
+                    chat_jid,
+                    &message.id,
+                )) && downloadable
+            }
+        }
+    }
+
+    /// Automatically fetch pending media according to the user's Storage settings.
+    pub(crate) fn maybe_auto_download_message(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        from_render: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let labs = crate::labs::current();
+        if labs.is_hidden(&chat_jid) {
+            return;
+        }
+        self.maybe_auto_download_with(chat_jid, message_id, from_render, labs.auto_download, cx);
+    }
+
+    fn maybe_auto_download_with(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        from_render: bool,
+        auto: crate::labs::AutoDownload,
+        cx: &mut Context<Self>,
+    ) {
+        if !auto.any_media()
+            || !self.is_connected()
+            || self.client.is_none()
+            || chat_jid == velo_core::STATUS_BROADCAST_JID
+            || (from_render && self.visible_chat.as_deref() != Some(chat_jid.as_str()))
+        {
+            return;
+        }
+        let Some((media, awaiting)) = self.find_chat(&chat_jid).and_then(|chat| {
+            chat.messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .filter(|m| !m.is_from_me && !m.revoked && !crate::labs::hidden_by_delete(m))
+                .and_then(|m| {
+                    m.media
+                        .as_ref()
+                        .map(|media| (media.clone(), self.awaiting_cached_media(&chat_jid, m)))
+                })
+        }) else {
+            return;
+        };
+        if awaiting
+            || !auto.includes(&media.media_type)
+            || self.is_downloading(&message_id)
+            || self.is_document_transfer_active(&chat_jid, &message_id)
+        {
+            return;
+        }
+        if !self.has_auto_download_slot() {
+            // A row asks again on its next draw. An arrival is announced once,
+            // so it waits its turn here.
+            if !from_render {
+                if self.auto_download_waiting.len() >= 512 {
+                    self.auto_download_waiting.shift_remove_index(0);
+                }
+                self.auto_download_waiting.insert((chat_jid, message_id));
+            }
+            return;
+        }
+
+        let has_local_bytes = !media.data_is_preview && !media.data.is_empty();
+        let scope = document_scope_key(&self.account_scope(), &chat_jid, &message_id);
+        let mime = media
+            .downloadable
+            .as_ref()
+            .map_or(media.mime_type.as_str(), |d| &d.mime_type);
+        let file_name = media
+            .file_name
+            .clone()
+            .unwrap_or_else(|| default_media_name(&message_id, mime));
+        // Only a message that has just arrived is written out as a file.
+        // What was saved is forgotten when Velo closes and a save never
+        // overwrites, so writing from a scroll through old messages would
+        // leave another "(1)" copy after every restart.
+        let save_to_downloads = !from_render
+            && auto.save_to_downloads
+            && crate::platform::download::SUPPORTS_SAVED_FILE_ACTIONS;
+        let downloadable = media.downloadable.clone().filter(|d| !d.is_thumbnail);
+
+        match media.media_type {
+            MediaType::Image => {
+                if !has_local_bytes {
+                    let Some(dl) = downloadable else { return };
+                    if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                        return;
+                    }
+                    if save_to_downloads {
+                        self.fetch_document(
+                            scope,
+                            file_name,
+                            dl,
+                            DestinationForFile::QuietDownloads,
+                            cx,
+                        );
+                    } else {
+                        self.fetch_image(message_id, dl, false, Some(chat_jid), cx);
+                    }
+                } else if save_to_downloads && !self.saved_documents.contains_key(&scope) {
+                    if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                        return;
+                    }
+                    self.start_document(
+                        scope,
+                        file_name,
+                        FileSource::Bytes(media.data),
+                        DestinationForFile::QuietDownloads,
+                        cx,
+                    );
+                }
+            }
+            MediaType::Sticker => {
+                if !has_local_bytes {
+                    let Some(dl) = downloadable else { return };
+                    if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                        return;
+                    }
+                    self.fetch_image(message_id, dl, false, Some(chat_jid), cx);
+                }
+            }
+            MediaType::Audio => {
+                if !has_local_bytes {
+                    let Some(dl) = downloadable else { return };
+                    if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                        return;
+                    }
+                    self.fetch_auto_audio(
+                        chat_jid,
+                        message_id,
+                        dl,
+                        file_name,
+                        save_to_downloads,
+                        cx,
+                    );
+                } else if save_to_downloads && !self.saved_documents.contains_key(&scope) {
+                    if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                        return;
+                    }
+                    self.start_document(
+                        scope,
+                        file_name,
+                        FileSource::Bytes(media.data),
+                        DestinationForFile::QuietDownloads,
+                        cx,
+                    );
+                }
+            }
+            MediaType::Video => {
+                if self.video_players.contains_key(&message_id)
+                    || self.saved_documents.contains_key(&scope)
+                {
+                    return;
+                }
+                let Some(dl) = downloadable else { return };
+                if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                    return;
+                }
+                if save_to_downloads {
+                    self.fetch_document(
+                        scope,
+                        file_name,
+                        dl,
+                        DestinationForFile::QuietDownloads,
+                        cx,
+                    );
+                } else {
+                    self.fetch_auto_to_cache(message_id, dl, cx);
+                }
+            }
+            MediaType::Document => {
+                if self.saved_documents.contains_key(&scope) {
+                    return;
+                }
+                let Some(dl) = downloadable else { return };
+                if !self.record_auto_download_attempt(&chat_jid, &message_id) {
+                    return;
+                }
+                if from_render {
+                    self.fetch_auto_to_cache(message_id, dl, cx);
+                    return;
+                }
+                let destination = if save_to_downloads {
+                    DestinationForFile::QuietDownloads
+                } else {
+                    DestinationForFile::QuietCache
+                };
+                self.fetch_document(scope, file_name, dl, destination, cx);
+            }
+        }
+    }
+
+    fn fetch_auto_audio(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        downloadable: DownloadableMedia,
+        file_name: String,
+        save_to_downloads: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.begin_download(&message_id, cx) {
+            return;
+        }
+        let download_rx = {
+            let Some(client) = &self.client else {
+                self.finish_download(&message_id);
+                return;
+            };
+            client.download_downloadable_media(downloadable)
+        };
+        let generation = self.document_state_generation;
+        let account = self.account_scope();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let result = download_with_timeout(download_rx).await;
+            let _ = entity.update(cx, |app, cx| {
+                app.finish_download(&message_id);
+                if !document_state_matches(
+                    app.document_state_generation,
+                    &app.account_scope(),
+                    generation,
+                    &account,
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        app.update_chat_media_data(
+                            Some(&chat_jid),
+                            &message_id,
+                            data.clone(),
+                            false,
+                            cx,
+                        );
+                        if save_to_downloads {
+                            let scope = document_scope_key(&account, &chat_jid, &message_id);
+                            if !app.saved_documents.contains_key(&scope) {
+                                app.start_document(
+                                    scope,
+                                    file_name,
+                                    FileSource::Bytes(data),
+                                    DestinationForFile::QuietDownloads,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => warn!("Auto-download audio failed: {e}"),
+                }
+                app.pump_auto_downloads(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fill the daemon's shared media cache and keep nothing here, so opening
+    /// the video or document later needs no download.
+    fn fetch_auto_to_cache(
+        &mut self,
+        message_id: String,
+        downloadable: DownloadableMedia,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.begin_download(&message_id, cx) {
+            return;
+        }
+        let download_rx = {
+            let Some(client) = &self.client else {
+                self.finish_download(&message_id);
+                return;
+            };
+            client.download_downloadable_media(downloadable)
+        };
+        let generation = self.document_state_generation;
+        let account = self.account_scope();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let result = download_with_timeout(download_rx).await;
+            let _ = entity.update(cx, |app, cx| {
+                app.finish_download(&message_id);
+                if !document_state_matches(
+                    app.document_state_generation,
+                    &app.account_scope(),
+                    generation,
+                    &account,
+                ) {
+                    return;
+                }
+                if let Err(e) = result {
+                    warn!("Auto-download to cache failed: {e}");
+                }
+                app.pump_auto_downloads(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Whether a download for this message is in flight.
     pub fn is_downloading(&self, message_id: &str) -> bool {
         self.downloads_in_flight.contains(message_id)
@@ -1063,15 +1648,201 @@ impl WhatsAppApp {
             self.downloads_in_flight.remove(&id);
         }
         self.channel_preview_attempts.clear();
+        self.auto_download_attempts.clear();
+        self.auto_download_waiting.clear();
         self.saved_documents.clear();
-        self.document_downloads_in_flight.clear();
-        self.save_as_after_download.clear();
-        self.downloads_after_download.clear();
+        self.recent_exports.clear();
+        self.document_transfers.clear();
     }
-    /// Download a document into Velo's download cache, from where it opens.
-    /// Documents open in external apps, so bytes on disk beat cached bytes.
-    /// Reaching the user's own folders is "Save as…": see
-    /// [`save_file_as`](Self::save_file_as).
+
+    fn pending_photo(&self, scope: &DocumentScope) -> Option<&DownloadableMedia> {
+        let message = self
+            .find_chat(&scope.1)?
+            .messages
+            .iter()
+            .find(|m| m.id == scope.2)?;
+        let media = message.media.as_ref()?;
+        if crate::labs::hidden_by_delete(message)
+            || !matches!(media.media_type, MediaType::Image | MediaType::Sticker)
+            || (!media.data_is_preview && !media.data.is_empty())
+        {
+            return None;
+        }
+        media.downloadable.as_ref().filter(|d| !d.is_thumbnail)
+    }
+
+    fn start_document(
+        &mut self,
+        scope: DocumentScope,
+        file_name: String,
+        source: FileSource,
+        destination: DestinationForFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, cancelled)) = self.document_transfers.begin(&scope, destination) else {
+            return;
+        };
+        let generation = self.document_state_generation;
+        // A file export and the chat can share one full-resolution download.
+        // Retain the descriptor so a late result cannot replace an edited photo.
+        let photo = if matches!(source, FileSource::Remote(..)) {
+            self.pending_photo(&scope).cloned()
+        } else {
+            None
+        };
+        let mut source = source;
+        if let FileSource::Remote(_, meter) = &mut source
+            && let Some(row) = self.document_transfers.rows.get_mut(&scope)
+        {
+            row.progress = meter.take();
+        }
+        cx.notify();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let fetched = match source {
+                FileSource::Bytes(bytes) => Ok(bytes),
+                FileSource::Remote(rx, _) => {
+                    // Stop waiting and revoke the local save on cancel. The
+                    // daemon may finish filling its shared cache independently.
+                    let result = futures_lite::future::or(
+                        async {
+                            let _ = cancelled.await;
+                            None
+                        },
+                        async { Some(download_with_timeout(rx).await) },
+                    )
+                    .await;
+                    let Some(result) = result else { return };
+                    result
+                }
+            };
+            let result = match fetched {
+                Ok(data) => {
+                    let Ok(Some((current_generation, account))) = entity.update(cx, |app, cx| {
+                        if !app.document_transfers.saving(&scope, id) {
+                            return None;
+                        }
+                        if let Some(expected) = photo.as_ref()
+                            && !data.is_empty()
+                            && generation == app.document_state_generation
+                            && app.account_scope() == scope.0
+                            && app.pending_photo(&scope) == Some(expected)
+                        {
+                            app.update_chat_media_data(
+                                Some(&scope.1),
+                                &scope.2,
+                                data.clone(),
+                                false,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                        Some((app.document_state_generation, app.account_scope()))
+                    }) else {
+                        return;
+                    };
+                    let Some(outcome) = handoff_if_current(
+                        current_generation,
+                        &account,
+                        generation,
+                        &scope.0,
+                        hand_to_user(cx, file_name, data, destination),
+                    )
+                    .await
+                    else {
+                        let _ = entity.update(cx, |app, _| {
+                            app.document_transfers.finish(&scope, id, false)
+                        });
+                        return;
+                    };
+                    outcome
+                }
+                Err(e) => Err(what_went_wrong(crate::tr!(CouldNotDownloadThatFile), &e)),
+            };
+            let _ = entity.update(cx, |app, cx| {
+                if !app.document_transfers.finish(&scope, id, result.is_err())
+                    || !document_state_matches(
+                        app.document_state_generation,
+                        &app.account_scope(),
+                        generation,
+                        &scope.0,
+                    )
+                {
+                    return;
+                }
+                match result {
+                    Ok(crate::platform::download::DownloadOutcome::NativeFile(path)) => {
+                        let key = document_scope_key(&app.account_scope(), &scope.1, &scope.2);
+                        match destination {
+                            DestinationForFile::SaveAs => app.save_file_as(path.clone(), cx),
+                            DestinationForFile::Downloads => {
+                                app.track_export(&path, cx);
+                                let shown = path.file_name().unwrap_or_default().to_string_lossy();
+                                app.notify_user(
+                                    crate::tr!(saved_as, shown),
+                                    notices::Tone::Info,
+                                    cx,
+                                );
+                            }
+                            DestinationForFile::QuietDownloads => {
+                                app.track_export(&path, cx);
+                            }
+                            DestinationForFile::Clipboard => {
+                                if app.selected_chat.as_deref() == Some(scope.1.as_str())
+                                    && let Some(message) =
+                                        app.find_chat(&scope.1).and_then(|chat| {
+                                            chat.messages.iter().find(|m| {
+                                                m.id == scope.2 && !crate::labs::hidden_by_delete(m)
+                                            })
+                                        })
+                                {
+                                    Self::copy_file_paths(
+                                        vec![path.clone()],
+                                        message.content.clone(),
+                                        cx,
+                                    );
+                                }
+                            }
+                            DestinationForFile::PreviewPdf => {
+                                // A late response may populate the cache, but must not
+                                // open a private document over a different conversation.
+                                if app.selected_chat.as_ref() == Some(&scope.1)
+                                    && !crate::labs::current().is_hidden(&scope.1)
+                                    && app.find_chat(&scope.1).is_some_and(|chat| {
+                                        chat.messages.iter().any(|m| {
+                                            m.id == scope.2
+                                                && !m.revoked
+                                                && !crate::labs::hidden_by_delete(m)
+                                        })
+                                    })
+                                {
+                                    crate::platform::pdf::preview(&path, cx);
+                                }
+                            }
+                            DestinationForFile::Cache | DestinationForFile::QuietCache => {}
+                        }
+                        app.saved_documents.insert(key, path);
+                    }
+                    Ok(crate::platform::download::DownloadOutcome::BrowserDownloadRequested(_)) => {
+                    }
+                    Err(e) => {
+                        if matches!(
+                            destination,
+                            DestinationForFile::QuietDownloads | DestinationForFile::QuietCache
+                        ) {
+                            warn!("Auto-download failed: {e}");
+                        } else {
+                            app.notify_user(e, notices::Tone::Problem, cx);
+                        }
+                    }
+                }
+                app.pump_auto_downloads(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Download into the cache for opening without exporting another copy.
     pub fn download_document(
         &mut self,
         message_id: String,
@@ -1079,112 +1850,49 @@ impl WhatsAppApp {
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
-        if self.client.is_none() {
-            warn!("Cannot download document: client is unavailable");
-            return;
-        }
-        // Deduplicate within this account/chat/message, without blocking a
-        // different conversation that happens to reuse the same message id.
         let Some(scope) = self.document_scope(&message_id) else {
             return;
         };
-        if !self.document_downloads_in_flight.insert(scope.clone()) {
+        self.fetch_document(
+            scope,
+            file_name,
+            downloadable,
+            DestinationForFile::Cache,
+            cx,
+        );
+    }
+
+    fn fetch_document(
+        &mut self,
+        scope: DocumentScope,
+        file_name: String,
+        downloadable: DownloadableMedia,
+        destination: DestinationForFile,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .document_transfers
+            .rows
+            .get(&self.document_transfers.key(&scope))
+            .is_some_and(|a| a.phase != FilePhase::Failed)
+        {
             return;
         }
-        cx.notify();
         let Some(client) = &self.client else {
-            self.document_downloads_in_flight.remove(&scope);
+            self.notify_user(
+                crate::tr!(CouldNotDownloadThatFile),
+                notices::Tone::Problem,
+                cx,
+            );
             return;
         };
-        let download_rx = client.download_downloadable_media(downloadable);
-        let expected_scope = scope.clone();
-        let expected_generation = self.document_state_generation;
-
-        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match download_with_timeout(download_rx).await {
-                Ok(data) => {
-                    // The download can outlive its account. Check on the app
-                    // thread immediately before starting any native or browser
-                    // handoff; a stale completion must not write to Downloads.
-                    let current_state = entity
-                        .update(cx, |app, _| {
-                            (app.document_state_generation, app.account_scope())
-                        })
-                        .ok();
-                    if let Some((current_generation, current_account)) = current_state
-                        && let Some(result) = handoff_if_current(
-                            current_generation,
-                            &current_account,
-                            expected_generation,
-                            &expected_scope.0,
-                            hand_to_user(cx, file_name, data),
-                        )
-                        .await
-                    {
-                        match result {
-                            Ok(crate::platform::download::DownloadOutcome::NativeFile(path)) => {
-                                let display = path.display().to_string();
-                                let _ = entity.update(cx, |app, cx| {
-                                    if document_state_matches(
-                                        app.document_state_generation,
-                                        &app.account_scope(),
-                                        expected_generation,
-                                        &expected_scope.0,
-                                    ) {
-                                        let scope = (
-                                            app.account_scope(),
-                                            expected_scope.1.clone(),
-                                            expected_scope.2.clone(),
-                                        );
-                                        if app.save_as_after_download.remove(&scope) {
-                                            app.save_file_as(path.clone(), cx);
-                                        }
-                                        if app.downloads_after_download.remove(&scope) {
-                                            app.copy_to_downloads(path.clone(), cx);
-                                        }
-                                        app.saved_documents.insert(scope, path);
-                                        cx.notify();
-                                    }
-                                });
-                                info!("Document {message_id} saved to {display}");
-                            }
-                            Ok(crate::platform::download::DownloadOutcome::BrowserDownloadRequested(
-                                where_it_went,
-                            )) => {
-                                info!("Document {message_id} handed to {where_it_went}");
-                            }
-                            Err(e) => {
-                                warn!("Failed to save document {message_id}: {e}");
-                                say_if_document_current(
-                                    &entity,
-                                    cx,
-                                    expected_generation,
-                                    &expected_scope.0,
-                                    e,
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to download document {}: {}", message_id, e);
-                    say_if_document_current(
-                        &entity,
-                        cx,
-                        expected_generation,
-                        &expected_scope.0,
-                        what_went_wrong(crate::tr!(CouldNotDownloadThatFile), &e),
-                    );
-                }
-            }
-            let _ = entity.update(cx, |app, cx| {
-                if app.document_state_generation == expected_generation {
-                    app.document_downloads_in_flight.remove(&scope);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let (meter, progress) =
+            super::transfer_meter::Meter::subscribe(downloadable.file_length, cx);
+        let source = FileSource::Remote(
+            client.download_with_progress(downloadable, Some(progress)),
+            Some(meter),
+        );
+        self.start_document(scope, file_name, source, destination, cx);
     }
     /// Identity tuple for a document operation; a message id alone is not
     /// unique across accounts or conversations.
@@ -1204,10 +1912,252 @@ impl WhatsAppApp {
         ))
     }
 
-    /// Whether this document is being saved in the current account/chat.
+    fn transfer_key(&self, message_id: &str) -> Option<DocumentScope> {
+        if self.document_transfers.rows.is_empty() {
+            return None;
+        }
+        let scope = self.document_scope(message_id)?;
+        Some(self.document_transfers.key(&scope))
+    }
+
     pub fn is_document_downloading(&self, message_id: &str) -> bool {
-        self.document_scope(message_id)
-            .is_some_and(|scope| self.document_downloads_in_flight.contains(&scope))
+        self.transfer_key(message_id)
+            .and_then(|scope| self.document_transfers.rows.get(&scope))
+            .is_some_and(|a| a.phase != FilePhase::Failed)
+    }
+
+    #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+    pub(super) fn review_progress(&mut self, cx: &mut App) -> Vec<crate::session::ByteSender> {
+        (8..240)
+            .step_by(16)
+            .map(|ix| {
+                let key = document_scope_key(
+                    &self.account_scope(),
+                    "fixture0@example.invalid",
+                    &format!("review-0-{ix}"),
+                );
+                self.document_transfers
+                    .begin(&key, DestinationForFile::Downloads)
+                    .unwrap();
+                let (meter, tx) = super::transfer_meter::Meter::subscribe(8_000_000, cx);
+                self.document_transfers.rows.get_mut(&key).unwrap().progress = Some(meter);
+                tx
+            })
+            .collect()
+    }
+
+    #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+    pub(super) fn review_transfers(&mut self, cx: &mut App) {
+        for i in 0..3 {
+            let key = document_scope_key(
+                &self.account_scope(),
+                "fixture0@example.invalid",
+                &format!("review-0-{i}"),
+            );
+            let (id, _) = self
+                .document_transfers
+                .begin(&key, DestinationForFile::Downloads)
+                .unwrap();
+            match i {
+                0 => {
+                    self.document_transfers.finish(&key, id, true);
+                }
+                1 => self.document_transfers.pause(&key, id),
+                _ => {
+                    let (meter, progress) = super::transfer_meter::Meter::subscribe(8_000_000, cx);
+                    self.document_transfers.rows.get_mut(&key).unwrap().progress = Some(meter);
+                    let _ = progress.send((1, 5_040_000));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn active_downloads(&self, entity: Entity<Self>, cx: &App) -> Vec<gpui::AnyElement> {
+        use gpui_component::ActiveTheme as _;
+        let metrics = cx.product().metrics;
+        let labs = crate::labs::current();
+        let mut attempts = self.document_transfers.rows.iter().collect::<Vec<_>>();
+        attempts.sort_unstable_by_key(|(_, row)| std::cmp::Reverse(row.id));
+        attempts
+            .into_iter()
+            .filter_map(|(key, row)| {
+                if labs.is_hidden(&key.1)
+                    || (matches!(
+                        row.destination,
+                        DestinationForFile::Clipboard | DestinationForFile::PreviewPdf
+                    ) && self.selected_chat.as_ref() != Some(&key.1))
+                {
+                    return None;
+                }
+                let chat = self.find_chat(&key.1)?;
+                let msg = chat
+                    .messages
+                    .iter()
+                    .find(|m| m.id == key.2 && !m.revoked && !crate::labs::hidden_by_delete(m))?;
+                let media = msg.media.as_ref()?;
+                let title = media
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| default_media_name(&key.2, &media.mime_type));
+                let controls = self.download_controls(&key.1, &key.2, entity.clone(), false, cx)?;
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(metrics.space_md())
+                        .p(metrics.space_md())
+                        .rounded(metrics.radius_lg())
+                        .bg(cx.theme().primary.opacity(0.09))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(title))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(metrics.text_small())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(chat.name.clone()),
+                                ),
+                        )
+                        .child(controls)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    /// Each surface renders the same commands, scoped to the original
+    /// conversation and attempt even if the list is recycled before a click.
+    pub(crate) fn download_controls(
+        &self,
+        jid: &str,
+        message_id: &str,
+        entity: Entity<Self>,
+        compact: bool,
+        cx: &App,
+    ) -> Option<gpui::AnyElement> {
+        use gpui_component::{
+            ActiveTheme as _, Sizable as _,
+            button::{Button, ButtonVariants as _},
+        };
+        if self.document_transfers.rows.is_empty() {
+            return None;
+        }
+        let key = self.document_transfers.key(&document_scope_key(
+            &self.account_scope(),
+            jid,
+            message_id,
+        ));
+        let row = self.document_transfers.rows.get(&key)?;
+        let id = row.id;
+        let failed = row.phase == FilePhase::Failed;
+        let paused = row.phase == FilePhase::Paused;
+        let label = match row.phase {
+            FilePhase::Fetching => crate::tr!(Downloading),
+            FilePhase::Paused => "Save paused",
+            FilePhase::Saving => crate::tr!(Saving),
+            FilePhase::Failed => crate::tr!(DownloadFailed),
+        };
+        let button = |text: &'static str, retry: bool| {
+            let entity = entity.clone();
+            let key = key.clone();
+            Button::new(gpui::SharedString::from(format!(
+                "file-{compact}-{id}-{retry}"
+            )))
+            .small()
+            .ghost()
+            .label(text)
+            .accessibility_label(if !failed && !retry {
+                crate::tr!(CancelFileSave)
+            } else {
+                text
+            })
+            .tab_stop(true)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                entity.update(cx, |app, cx| {
+                    if app.document_transfers.key(&document_scope_key(
+                        &app.account_scope(),
+                        &key.1,
+                        &key.2,
+                    )) != key
+                    {
+                        return;
+                    }
+                    let destination = app.document_transfers.dismiss(&key, id);
+                    app.pump_auto_downloads(cx);
+                    if retry && let Some(destination) = destination {
+                        app.save_media_for_chat(&key.1, &key.2, destination, cx);
+                    }
+                    cx.notify();
+                })
+            })
+        };
+        let metrics = cx.product().metrics;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .flex_wrap()
+                .gap(metrics.space_sm())
+                .pr(metrics.space_sm())
+                .text_size(metrics.text_small())
+                .text_color(cx.theme().foreground)
+                .when(!failed && !paused, |el| {
+                    if let Some(meter) = &row.progress {
+                        return el.child(meter.clone());
+                    }
+                    el.child(crate::components::parts::transfer_ring(
+                        format!("ring-download-{id}").into(),
+                        cx,
+                    ))
+                })
+                .when(!compact || row.phase == FilePhase::Saving, |el| {
+                    el.child(label)
+                })
+                .when(paused, |el| el.child(button("Resume save", true)))
+                .when(
+                    row.phase == FilePhase::Fetching && row.progress.is_some(),
+                    |el| {
+                        let entity = entity.clone();
+                        let key = key.clone();
+                        el.child(
+                            Button::new(("pause-file", id as usize))
+                                .label("Pause save")
+                                .tooltip("Pause this save. The shared download may continue.")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    entity.update(cx, |app, cx| {
+                                        app.document_transfers.pause(&key, id);
+                                        app.pump_auto_downloads(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    },
+                )
+                .when(failed, |el| el.child(button(crate::tr!(RetryNow), true)))
+                .when(row.phase != FilePhase::Saving, |el| {
+                    el.child(button(
+                        if failed {
+                            crate::tr!(DismissTransfer)
+                        } else {
+                            crate::tr!(Cancel)
+                        },
+                        false,
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 
     /// The saved native destination for this message in the current chat.
@@ -1217,13 +2167,26 @@ impl WhatsAppApp {
             .cloned()
     }
 
+    /// An explicit preview must never dispatch a sender-controlled file to
+    /// the system shell, even if the MIME type and extension disagree.
+    pub fn preview_pdf(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .saved_document_path(message_id)
+            .filter(|path| path.is_file())
+        {
+            crate::platform::pdf::preview(&path, cx);
+        } else {
+            self.save_media_for(message_id, DestinationForFile::PreviewPdf, cx);
+        }
+    }
+
     /// Open the exact file produced by the save operation, if it still exists.
     pub fn open_saved_document(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let Some(path) = self.saved_document_path(message_id) else {
             return;
         };
         if path.is_file() {
-            cx.open_with_system(&path);
+            crate::platform::pdf::open(&path, cx);
         } else if let Some(scope) = self.document_scope(message_id) {
             self.saved_documents.remove(&scope);
             cx.notify();
@@ -1265,13 +2228,7 @@ impl WhatsAppApp {
             self.save_file_as(path, cx);
             return;
         }
-        if crate::platform::download::SUPPORTS_SAVED_FILE_ACTIONS
-            && let Some(scope) = self.document_scope(message_id)
-        {
-            self.save_as_after_download.insert(scope);
-        }
-        // On a page this hands the file to the browser, which asks where.
-        self.save_media(message_id, cx);
+        self.save_media_for(message_id, DestinationForFile::SaveAs, cx);
     }
 
     /// One click: a copy of a message's file in the Downloads folder, with
@@ -1284,49 +2241,46 @@ impl WhatsAppApp {
             self.copy_to_downloads(path, cx);
             return;
         }
-        if crate::platform::download::SUPPORTS_SAVED_FILE_ACTIONS
-            && let Some(scope) = self.document_scope(message_id)
-        {
-            self.downloads_after_download.insert(scope);
-        }
-        self.save_media(message_id, cx);
+        self.save_media_for(message_id, DestinationForFile::Downloads, cx);
     }
 
     /// Copy `source` into Downloads under its own name, never over a file.
     #[cfg(not(target_family = "wasm"))]
     pub fn copy_to_downloads(&mut self, source: std::path::PathBuf, cx: &mut Context<Self>) {
-        let name = source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string());
+        let generation = self.document_state_generation;
+        let account = self.account_scope();
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let copied = cx
                 .background_spawn(async move {
                     let folder = crate::platform::files::downloads()?;
-                    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-                    let target = crate::platform::files::unused_path(&folder, &name);
-                    std::fs::copy(&source, &target)
-                        .map(|_| target)
+                    crate::platform::files::copy_unique(&folder, &source)
                         .map_err(|error| error.to_string())
                 })
                 .await;
-            let _ = entity.update(cx, |app, cx| match copied {
-                Ok(target) => {
-                    let shown = target
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    app.notify_user(
-                        format!("Saved to Downloads: {shown}"),
-                        notices::Tone::Info,
-                        cx,
-                    );
+            let _ = entity.update(cx, |app, cx| {
+                if !document_state_matches(
+                    app.document_state_generation,
+                    &app.account_scope(),
+                    generation,
+                    &account,
+                ) {
+                    return;
                 }
-                Err(error) => app.notify_user(
-                    crate::tr!(could_not_save_file, error),
-                    notices::Tone::Problem,
-                    cx,
-                ),
+                match copied {
+                    Ok(target) => {
+                        app.track_export(&target, cx);
+                        let shown = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        app.notify_user(crate::tr!(saved_as, shown), notices::Tone::Info, cx);
+                    }
+                    Err(error) => app.notify_user(
+                        crate::tr!(could_not_save_file, error),
+                        notices::Tone::Problem,
+                        cx,
+                    ),
+                }
             });
         })
         .detach();
@@ -1347,6 +2301,8 @@ impl WhatsAppApp {
         else {
             return;
         };
+        let account = self.account_scope();
+        let generation = self.document_state_generation;
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let target = match chosen.await {
@@ -1358,26 +2314,59 @@ impl WhatsAppApp {
                     return;
                 }
             };
+            // The dialog can outlive the account which opened it.
+            if entity
+                .update(cx, |app, _| {
+                    document_state_matches(
+                        app.document_state_generation,
+                        &app.account_scope(),
+                        generation,
+                        &account,
+                    )
+                })
+                .ok()
+                != Some(true)
+            {
+                return;
+            }
             let copied = cx
                 .background_spawn(async move {
+                    // The save dialog can return the already open file. Avoid
+                    // truncating the source before the copy begins.
+                    if let Ok(existing) = target.canonicalize()
+                        && source.canonicalize().is_ok_and(|path| path == existing)
+                    {
+                        return Ok(target);
+                    }
                     std::fs::copy(&source, &target)
                         .map(|_| target)
                         .map_err(|error| error.to_string())
                 })
                 .await;
-            let _ = entity.update(cx, |app, cx| match copied {
-                Ok(target) => {
-                    let shown = target
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    app.notify_user(crate::tr!(saved_as, shown), notices::Tone::Info, cx);
+            let _ = entity.update(cx, |app, cx| {
+                if !document_state_matches(
+                    app.document_state_generation,
+                    &app.account_scope(),
+                    generation,
+                    &account,
+                ) {
+                    return;
                 }
-                Err(error) => app.notify_user(
-                    crate::tr!(could_not_save_file, error),
-                    notices::Tone::Problem,
-                    cx,
-                ),
+                match copied {
+                    Ok(target) => {
+                        app.track_export(&target, cx);
+                        let shown = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        app.notify_user(crate::tr!(saved_as, shown), notices::Tone::Info, cx);
+                    }
+                    Err(error) => app.notify_user(
+                        crate::tr!(could_not_save_file, error),
+                        notices::Tone::Problem,
+                        cx,
+                    ),
+                }
             });
         })
         .detach();
@@ -1388,22 +2377,64 @@ impl WhatsAppApp {
     /// Distinct from `download_document`, which fetches first: by the time
     /// the viewer can show a picture its bytes are local, and re-fetching
     /// them to save them would cost a round trip for nothing.
-    pub fn save_media(&mut self, message_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn copy_media_file(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.save_media_for(id, DestinationForFile::Clipboard, cx);
+    }
+
+    fn save_media_for(
+        &mut self,
+        message_id: &str,
+        destination: DestinationForFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(jid) = self.selected_chat.clone() else {
+            return;
+        };
+        self.save_media_for_chat(&jid, message_id, destination, cx);
+    }
+
+    // Keep explicit user exports visible without indexing unrelated files
+    // in the system Downloads folder or persisting paths after logout.
+    fn track_export(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.recent_exports.retain(|p| p != path);
+        self.recent_exports.push_front(path.to_owned());
+        self.recent_exports.truncate(256);
+        if self.files_open
+            && let Some(view) = self.files_view.clone()
+        {
+            view.update(cx, |v, cx| v.refresh(cx));
+        }
+    }
+
+    pub(crate) fn save_tile(&mut self, jid: &str, id: &str, cx: &mut Context<Self>) {
+        if !crate::labs::current().is_hidden(jid) {
+            self.save_media_for_chat(jid, id, DestinationForFile::Downloads, cx);
+        }
+    }
+
+    fn save_media_for_chat(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        destination: DestinationForFile,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = document_scope_key(&self.account_scope(), jid, message_id);
         let Some(media) = self
-            .selected_chat_data()
+            .find_chat(jid)
             .and_then(|chat| {
                 chat.messages
                     .iter()
                     .find(|message| message.id == message_id)
-                    .cloned()
             })
-            .and_then(|message| {
-                (!crate::labs::hidden_by_delete(&message))
-                    .then_some(message.media)
-                    .flatten()
-            })
+            .filter(|message| !message.revoked && !crate::labs::hidden_by_delete(message))
+            .and_then(|message| message.media.clone())
         else {
-            warn!("nothing to save for {message_id}");
+            self.notify_user(
+                crate::tr!(AttachmentUnavailable),
+                notices::Tone::Problem,
+                cx,
+            );
             return;
         };
 
@@ -1421,62 +2452,23 @@ impl WhatsAppApp {
         };
         if media.data_is_preview || media.data.is_empty() {
             if let Some(downloadable) = media.downloadable {
-                self.download_document(message_id.to_string(), file_name, downloadable, cx);
+                self.fetch_document(scope, file_name, downloadable, destination, cx);
             } else {
                 self.notify_user(
-                    "The original attachment is unavailable.",
+                    crate::tr!(AttachmentUnavailable),
                     notices::Tone::Problem,
                     cx,
                 );
             }
             return;
         }
-        let Some(scope) = self.document_scope(message_id) else {
-            return;
-        };
-        if !self.document_downloads_in_flight.insert(scope.clone()) {
-            return;
-        }
-        cx.notify();
-        let generation = self.document_state_generation;
-        let data = Arc::clone(&media.data);
-        let id = message_id.to_string();
-
-        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match hand_to_user(cx, file_name, data).await {
-                Ok(crate::platform::download::DownloadOutcome::NativeFile(path)) => {
-                    info!("Saved {id} to {}", path.display());
-                    let _ = entity.update(cx, |app, cx| {
-                        if app.document_state_generation == generation
-                            && app.account_scope() == scope.0
-                        {
-                            if app.save_as_after_download.remove(&scope) {
-                                app.save_file_as(path.clone(), cx);
-                            }
-                            if app.downloads_after_download.remove(&scope) {
-                                app.copy_to_downloads(path.clone(), cx);
-                            }
-                            app.saved_documents.insert(scope.clone(), path);
-                            cx.notify();
-                        }
-                    });
-                }
-                Ok(crate::platform::download::DownloadOutcome::BrowserDownloadRequested(
-                    description,
-                )) => info!("Saved {id} to {description}"),
-                Err(e) => {
-                    warn!("Failed to save {id}: {e}");
-                    say_if_document_current(&entity, cx, generation, &scope.0, e);
-                }
-            }
-            let _ = entity.update(cx, |app, cx| {
-                if app.document_state_generation == generation {
-                    app.document_downloads_in_flight.remove(&scope);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.start_document(
+            scope,
+            file_name,
+            FileSource::Bytes(media.data),
+            destination,
+            cx,
+        );
     }
 
     /// Get the video player state for a message (if any)
@@ -1583,9 +2575,11 @@ impl WhatsAppApp {
         // Least recently used first, never one that is being drawn, until
         // this one fits — see `DECODED_IMAGE_BUDGET` for why there are two
         // bounds and `MIN_DECODED_IMAGES` for why the byte one gives way.
-        let cost = image.bytes.len();
-        let mut held: usize = cache.values().map(|(seen, _)| seen.bytes).sum();
-        while super::over_budget(held + cost, cache.len()) {
+        let cost = image.cache_cost();
+        let mut held = cache.values().fold(0usize, |total, (_, image)| {
+            total.saturating_add(image.cache_cost())
+        });
+        while super::over_budget(held.saturating_add(cost), cache.len()) {
             let Some(at) = cache
                 .keys()
                 .position(|key| !pinned.contains(&Some(key.as_str())))
@@ -1598,7 +2592,7 @@ impl WhatsAppApp {
                 break;
             };
             if let Some((_, evicted)) = cache.shift_remove_index(at) {
-                held = held.saturating_sub(evicted.0.bytes);
+                held = held.saturating_sub(evicted.1.cache_cost());
             }
         }
 
@@ -1716,7 +2710,7 @@ impl WhatsAppApp {
     pub fn toggle_video(
         &mut self,
         message_id: String,
-        downloadable: DownloadableMedia,
+        downloadable: Option<DownloadableMedia>,
         cx: &mut Context<Self>,
     ) {
         // Get player state first to determine action
@@ -1839,11 +2833,51 @@ impl WhatsAppApp {
         }
         cx.notify();
     }
-    /// Start downloading a video for playback
+    /// Full video bytes already held for this message, never the poster.
+    fn local_video_bytes(&self, message_id: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.video_media(message_id).and_then(|media| {
+            (!media.data_is_preview && !media.data.is_empty())
+                .then(|| std::sync::Arc::clone(&media.data))
+        })
+    }
+
+    fn video_cache_key(&self, message_id: &str) -> Option<String> {
+        self.video_media(message_id).and_then(|media| {
+            media.cache_key.clone().or_else(|| {
+                media
+                    .downloadable
+                    .as_ref()
+                    .and_then(|dl| velo_core::download_cache_key(&dl.file_enc_sha256))
+            })
+        })
+    }
+
+    fn video_media(&self, message_id: &str) -> Option<&velo_core::MediaContent> {
+        let selected = self.selected_chat.as_deref().and_then(|jid| {
+            self.find_chat(jid).and_then(|chat| {
+                chat.messages
+                    .iter()
+                    .find(|message| message.id == message_id)
+                    .and_then(|message| message.media.as_ref())
+            })
+        });
+        selected
+            .or_else(|| {
+                self.chats.iter().find_map(|chat| {
+                    chat.messages
+                        .iter()
+                        .find(|message| message.id == message_id)
+                        .and_then(|message| message.media.as_ref())
+                })
+            })
+            .filter(|media| media.media_type == MediaType::Video)
+    }
+
+    /// Start playback from bytes already here, the local cache, or a download.
     fn start_video_download(
         &mut self,
         message_id: String,
-        downloadable: DownloadableMedia,
+        downloadable: Option<DownloadableMedia>,
         cx: &mut Context<Self>,
     ) {
         // Asked before the fetch, not after it. The decoder is built from the
@@ -1856,11 +2890,18 @@ impl WhatsAppApp {
             self.notify_user(reason.to_string(), crate::app::notices::Tone::Problem, cx);
             return;
         }
-        let Some(client) = &self.client else {
+
+        let local = self.local_video_bytes(&message_id);
+        let cache_key = self.video_cache_key(&message_id);
+        let cache = self.media_cache();
+        if local.is_none() && cache_key.is_none() && downloadable.is_none() {
+            warn!("Cannot play video: no local bytes and nothing to download");
+            return;
+        }
+        if local.is_none() && cache_key.is_none() && self.client.is_none() {
             warn!("Cannot download video: client is unavailable");
             return;
-        };
-        let download_rx = client.download_downloadable_media(downloadable);
+        }
 
         // Before the stop, which is what clears it: asked afterwards, this was
         // always `None`, so the filter below protected nothing.
@@ -1901,24 +2942,71 @@ impl WhatsAppApp {
         let preparation = player.set_downloading();
 
         let msg_id = message_id.clone();
+        let download_rx = downloadable.and_then(|downloadable| {
+            self.client
+                .as_ref()
+                .map(|client| client.download_downloadable_media(downloadable))
+        });
 
-        // Spawn a GPUI task to await the download result with timeout
+        // Spawn a GPUI task to reuse local bytes or await the download.
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match download_with_timeout(download_rx).await {
+            let data = if let Some(bytes) = local {
+                info!("Video reused {} cached bytes", bytes.len());
+                Ok(bytes)
+            } else if let (Some(cache), Some(key)) = (cache, cache_key) {
+                let read = cx.background_spawn({
+                    let cache = std::sync::Arc::clone(&cache);
+                    let key = key.clone();
+                    async move {
+                        if cache.defers_message_media() {
+                            cache.read_deferred(&key, 256 * 1024 * 1024)
+                        } else {
+                            cache.read(&key)
+                        }
+                    }
+                });
+                match read.await {
+                    Ok(bytes) => {
+                        info!("Video read {} bytes from the media cache", bytes.len());
+                        Ok(bytes)
+                    }
+                    Err(_) => match download_rx {
+                        Some(download_rx) => download_with_timeout(download_rx).await,
+                        None => Err(Failure::worth_retrying(
+                            "the cached video could not be read",
+                        )),
+                    },
+                }
+            } else if let Some(download_rx) = download_rx {
+                download_with_timeout(download_rx).await
+            } else {
+                Err(Failure::worth_retrying("the video is not available"))
+            };
+
+            match data {
                 Ok(data) => {
-                    info!("Video downloaded: {} bytes", data.len());
+                    info!("Video ready: {} bytes", data.len());
 
                     // Set to decoding state (quick UI update)
                     let current = entity
                         .update(cx, |app, cx| {
-                            let Some(player) = app
+                            if !app
                                 .video_players
-                                .get_mut(&msg_id)
-                                .filter(|player| player.owns_preparation(&preparation))
-                            else {
+                                .get(&msg_id)
+                                .is_some_and(|player| player.owns_preparation(&preparation))
+                            {
                                 return false;
-                            };
-                            player.set_decoding();
+                            }
+                            // Keep the file on the message so a later play
+                            // reuses these bytes instead of downloading again.
+                            app.update_message_media_data(
+                                &msg_id,
+                                std::sync::Arc::clone(&data),
+                                cx,
+                            );
+                            if let Some(player) = app.video_players.get_mut(&msg_id) {
+                                player.set_decoding();
+                            }
                             cx.notify();
                             true
                         })
@@ -2123,12 +3211,22 @@ async fn hand_to_user(
     cx: &mut gpui::AsyncApp,
     file_name: String,
     data: std::sync::Arc<Vec<u8>>,
+    destination: DestinationForFile,
 ) -> Result<crate::platform::download::DownloadOutcome, String> {
+    let write = move || {
+        if matches!(
+            destination,
+            DestinationForFile::Downloads | DestinationForFile::QuietDownloads
+        ) {
+            crate::platform::download::save_to_downloads(&file_name, &data)
+        } else {
+            crate::platform::download::save(&file_name, &data)
+        }
+    };
     if crate::platform::download::SAVES_OFF_THREAD {
-        cx.background_spawn(async move { crate::platform::download::save(&file_name, &data) })
-            .await
+        cx.background_spawn(async move { write() }).await
     } else {
-        crate::platform::download::save(&file_name, &data)
+        write()
     }
 }
 
@@ -2202,6 +3300,52 @@ mod tests {
         assert!(!pending.matches("voice-1", 7));
         assert!(!pending.matches("voice-2", 8));
         assert!(pending.matches("voice-1", 8));
+    }
+
+    #[gpui::test]
+    fn gallery_filters_before_paging_and_excludes_revoked_messages(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        app.update(cx, |app, cx| {
+            let mut chat = velo_core::Chat::new("gallery@example.invalid".into());
+            for i in 0..12 {
+                let mut msg =
+                    velo_core::ChatMessage::new_outgoing(format!("item-{i}"), String::new());
+                msg.timestamp = velo_core::fixtures::at(i);
+                let mut media = velo_core::MediaContent::image(
+                    std::sync::Arc::default(),
+                    "image/jpeg".into(),
+                    false,
+                );
+                if i > 4 {
+                    media.media_type = velo_core::MediaType::Video;
+                }
+                media.caption = Some("Cloud study".into());
+                msg.media = Some(media);
+                msg.revoked = i == 3;
+                chat.messages.push(msg);
+            }
+            app.chats.push(std::sync::Arc::new(chat));
+            for (page, expected) in [
+                (0, vec!["item-4", "item-2"]),
+                (1, vec!["item-1", "item-0"]),
+                (2, vec![]),
+            ] {
+                let (tiles, total) =
+                    app.media_hub("CLOUD", Some(&velo_core::MediaType::Image), page, 2, cx);
+                assert_eq!(total, 4);
+                assert_eq!(
+                    tiles
+                        .iter()
+                        .map(|t| t.message_id.as_str())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        });
     }
 
     #[gpui::test]
@@ -2323,6 +3467,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancelling_a_document_releases_the_receiver_and_never_exports_on_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        let (first, rx) = tokio::sync::oneshot::channel();
+        app.update(cx, |app, cx| {
+            app.selected_chat = Some("test@example.invalid".into());
+            app.start_document(
+                app.document_scope("report").unwrap(),
+                "report.pdf".into(),
+                FileSource::Remote(rx, None),
+                DestinationForFile::SaveAs,
+                cx,
+            );
+            assert!(app.is_document_downloading("report"));
+        });
+        cx.run_until_parked();
+        let (retry, rx) = tokio::sync::oneshot::channel();
+        app.update(cx, |app, cx| {
+            let scope = app.document_scope("report").unwrap();
+            let id = app.document_transfers.rows[&scope].id;
+            app.document_transfers.dismiss(&scope, id);
+            app.start_document(
+                app.document_scope("report").unwrap(),
+                "report.pdf".into(),
+                FileSource::Remote(rx, None),
+                DestinationForFile::Cache,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(first.is_closed());
+        assert!(!retry.is_closed());
+        drop(retry);
+        cx.run_until_parked();
+        app.update(cx, |app, _| {
+            let scope = app.document_scope("report").unwrap();
+            assert!(!app.is_document_downloading("report"));
+            assert!(app.saved_documents.is_empty());
+            let row = &app.document_transfers.rows[&scope];
+            assert_eq!(row.phase, FilePhase::Failed);
+            assert_eq!(row.destination, DestinationForFile::Cache);
+        });
+    }
+
+    #[gpui::test]
     fn logout_releases_image_slots_before_rejecting_late_completions(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2349,6 +3543,54 @@ mod tests {
                 generation,
                 &account
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn downloaded_photo_replaces_only_the_matching_unrevoked_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        app.update(cx, |app, cx| {
+            let scope = document_scope_key(&app.account_scope(), "fixture@example.invalid", "pic");
+            let mut message = velo_core::fixtures::message("pic", "fixture", "");
+            let mut photo = MediaContent::image(Arc::new(vec![0]), "image/jpeg".into(), true);
+            let download = DownloadableMedia {
+                direct_path: "/sample".into(),
+                media_key: vec![],
+                file_enc_sha256: vec![],
+                file_sha256: vec![],
+                static_url: None,
+                is_thumbnail: false,
+                file_length: 3,
+                mime_type: "image/png".into(),
+                duration_secs: None,
+                download_type: wacore::download::MediaType::Image,
+            };
+            photo.downloadable = Some(download.clone());
+            message.media = Some(photo);
+            let mut chat = Chat::new(scope.1.clone());
+            chat.messages.push(message);
+            app.chats.push(Arc::new(chat));
+            assert_eq!(app.pending_photo(&scope), Some(&download));
+            Arc::make_mut(&mut app.chats[0]).messages[0].revoked = true;
+            assert!(app.pending_photo(&scope).is_none());
+            Arc::make_mut(&mut app.chats[0]).messages[0].revoked = false;
+            app.update_chat_media_data(
+                Some(&scope.1),
+                &scope.2,
+                Arc::new(vec![1, 2, 3]),
+                false,
+                cx,
+            );
+            assert!(app.pending_photo(&scope).is_none());
+            let media = app.chats[0].messages[0].media.as_ref().unwrap();
+            assert_eq!(media.mime_type, "image/png");
+            assert!(!media.data_is_preview);
         });
     }
 
@@ -2479,11 +3721,357 @@ mod tests {
             assert_eq!(app.playback_epoch, epoch);
         });
     }
+
+    fn synthetic_downloadable(mime_type: &str, hash_byte: u8) -> DownloadableMedia {
+        DownloadableMedia {
+            direct_path: "/v/synthetic".into(),
+            media_key: vec![1; 32],
+            file_enc_sha256: vec![hash_byte; 32],
+            file_sha256: vec![2; 32],
+            static_url: None,
+            is_thumbnail: false,
+            file_length: 1024,
+            mime_type: mime_type.into(),
+            duration_secs: None,
+            download_type: wacore::download::MediaType::Image,
+        }
+    }
+
+    // `recording_test_session` and its socket pair exist on Linux only.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn auto_download_gates_categories_and_ignores_status_own_and_revoked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join(format!(
+            "velo-auto-download-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = velo_ipc::Endpoint::connect_at(&path).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut app = WhatsAppApp::new(cx);
+                app.client = Some(crate::session::Session::recording_test_session(endpoint));
+                app.app_state = AppState::Connected;
+                app.visible_chat = Some("peer@example.invalid".into());
+                app.selected_chat = Some("peer@example.invalid".into());
+                app
+            })
+        });
+
+        let auto = crate::labs::AutoDownload {
+            photos: true,
+            audio: true,
+            videos: true,
+            documents: true,
+            save_to_downloads: false,
+        };
+        let dl_img = synthetic_downloadable("image/jpeg", 0xab);
+        let mut incoming_pending = ChatMessage::new_incoming(
+            "auto-img".into(),
+            "peer@example.invalid".into(),
+            String::new(),
+        );
+        incoming_pending.media = Some(
+            velo_core::MediaContent::image(Arc::new(vec![1, 2, 3]), "image/jpeg".into(), true)
+                .with_download(Some(dl_img)),
+        );
+        let mut own_pending = ChatMessage::new_outgoing("own-img".into(), String::new());
+        own_pending.media = incoming_pending.media.clone();
+        let mut revoked_pending = incoming_pending.clone();
+        revoked_pending.id = "revoked-img".into();
+        revoked_pending.revoked = true;
+
+        app.update(cx, |app, cx| {
+            app.chats
+                .push(Arc::new(Chat::new("peer@example.invalid".into())));
+            assert!(app.needs_auto_download(
+                "peer@example.invalid",
+                &incoming_pending,
+                incoming_pending.media.as_ref().unwrap(),
+                auto,
+            ));
+            assert!(!app.needs_auto_download(
+                "peer@example.invalid",
+                &incoming_pending,
+                incoming_pending.media.as_ref().unwrap(),
+                crate::labs::AutoDownload::default(),
+            ));
+            assert!(!app.needs_auto_download(
+                "other@example.invalid",
+                &incoming_pending,
+                incoming_pending.media.as_ref().unwrap(),
+                auto,
+            ));
+
+            let mut status_chat = Chat::new(velo_core::STATUS_BROADCAST_JID.into());
+            status_chat.messages.push(incoming_pending.clone());
+            app.chats.push(Arc::new(status_chat));
+            app.maybe_auto_download_with(
+                velo_core::STATUS_BROADCAST_JID.into(),
+                incoming_pending.id.clone(),
+                false,
+                auto,
+                cx,
+            );
+            assert!(app.auto_download_attempts.is_empty());
+
+            app.find_chat_mut("peer@example.invalid")
+                .unwrap()
+                .messages
+                .extend([own_pending.clone(), revoked_pending.clone()]);
+            app.maybe_auto_download_with(
+                "peer@example.invalid".into(),
+                own_pending.id.clone(),
+                false,
+                auto,
+                cx,
+            );
+            app.maybe_auto_download_with(
+                "peer@example.invalid".into(),
+                revoked_pending.id.clone(),
+                false,
+                auto,
+                cx,
+            );
+            assert!(app.auto_download_attempts.is_empty());
+        });
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Saved files are forgotten on restart, so a document drawn again must
+    /// not be written to Downloads again; only one that just arrived is.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn auto_download_writes_files_only_for_messages_that_just_arrived(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path =
+            std::env::temp_dir().join(format!("velo-auto-save-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = velo_ipc::Endpoint::connect_at(&path).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        let jid = "peer@example.invalid";
+        app.update(cx, |app, cx| {
+            app.client = Some(crate::session::Session::recording_test_session(endpoint));
+            app.app_state = AppState::Connected;
+            app.visible_chat = Some(jid.into());
+            app.selected_chat = Some(jid.into());
+            let mut chat = Chat::new(jid.into());
+            for (id, hash) in [
+                ("scrolled", 1),
+                ("arrived", 2),
+                ("arrived-unsaved", 3),
+                ("burst", 4),
+            ] {
+                let mut message = ChatMessage::new_incoming(id.into(), jid.into(), String::new());
+                message.media = Some(
+                    velo_core::MediaContent::document(
+                        "application/pdf".into(),
+                        Some("report.pdf".into()),
+                    )
+                    .with_download(Some(synthetic_downloadable("application/pdf", hash))),
+                );
+                chat.messages.push(message);
+            }
+            app.chats.push(Arc::new(chat));
+
+            let auto = crate::labs::AutoDownload {
+                documents: true,
+                save_to_downloads: true,
+                ..Default::default()
+            };
+            app.maybe_auto_download_with(jid.into(), "scrolled".into(), true, auto, cx);
+            assert!(app.is_downloading("scrolled"));
+            assert!(app.document_transfers.rows.is_empty());
+
+            let destination = |app: &WhatsAppApp, id: &str| {
+                let scope = document_scope_key(&app.account_scope(), jid, id);
+                app.document_transfers.rows[&app.document_transfers.key(&scope)].destination
+            };
+            app.maybe_auto_download_with(jid.into(), "arrived".into(), false, auto, cx);
+            assert_eq!(
+                destination(app, "arrived"),
+                DestinationForFile::QuietDownloads
+            );
+
+            let unsaved = crate::labs::AutoDownload {
+                save_to_downloads: false,
+                ..auto
+            };
+            app.maybe_auto_download_with(jid.into(), "arrived-unsaved".into(), false, unsaved, cx);
+            assert_eq!(
+                destination(app, "arrived-unsaved"),
+                DestinationForFile::QuietCache
+            );
+
+            // Three are running, so a fourth waits, and drawing its row does
+            // not take the turn that will save it.
+            app.maybe_auto_download_with(jid.into(), "burst".into(), false, auto, cx);
+            assert_eq!(app.auto_download_waiting.len(), 1);
+            let burst = app.find_chat(jid).unwrap().messages[3].clone();
+            assert!(!app.needs_auto_download(jid, &burst, burst.media.as_ref().unwrap(), auto));
+            app.pump_auto_downloads_with(auto, cx);
+            assert_eq!(app.auto_download_waiting.len(), 1);
+            app.finish_download("scrolled");
+            app.pump_auto_downloads_with(auto, cx);
+            assert!(app.auto_download_waiting.is_empty());
+            assert_eq!(
+                destination(app, "burst"),
+                DestinationForFile::QuietDownloads
+            );
+        });
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn video_cache_key_falls_back_to_download_hash_without_overwriting_poster(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        app.update(cx, |app, _cx| {
+            let mut chat = Chat::new("peer@example.invalid".into());
+            let mut video = ChatMessage::new_incoming(
+                "vid-1".into(),
+                "peer@example.invalid".into(),
+                String::new(),
+            );
+            video.media = Some(
+                velo_core::MediaContent::video(Arc::new(vec![0xff, 0xd8, 0xff]), None)
+                    .with_download(Some(synthetic_downloadable("video/mp4", 0x2a))),
+            );
+            chat.messages.push(video);
+            app.chats.push(Arc::new(chat));
+            app.selected_chat = Some("peer@example.invalid".into());
+
+            let media = app.find_chat("peer@example.invalid").unwrap().messages[0]
+                .media
+                .as_ref()
+                .unwrap();
+            assert!(media.data_is_preview);
+            assert_eq!(
+                app.video_cache_key("vid-1").as_deref(),
+                Some("d-2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a")
+            );
+        });
+    }
 }
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, handoff_if_current};
+    use super::{
+        DestinationForFile, DocumentTransfers, FilePhase, document_scope_key, handoff_if_current,
+    };
+
+    #[test]
+    fn paused_attempt_cannot_save_or_finish_after_resume() {
+        let key = document_scope_key("account", "chat", "test");
+        let mut transfers = DocumentTransfers::default();
+        let (old, mut cancelled) = transfers
+            .begin(&key, DestinationForFile::Downloads)
+            .unwrap();
+        transfers.pause(&key, old);
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(!transfers.saving(&key, old));
+        assert!(!transfers.finish(&key, old, true));
+        let intent = transfers.dismiss(&key, old).unwrap();
+        assert_eq!(intent, DestinationForFile::Downloads);
+        let (new, _) = transfers.begin(&key, intent).unwrap();
+        transfers.pause(&key, old);
+        assert!(!transfers.finish(&key, old, false));
+        assert!(transfers.saving(&key, new));
+        transfers.pause(&key, new);
+        assert!(transfers.finish(&key, new, false));
+    }
+
+    #[test]
+    fn a_failure_never_arms_the_next_download() {
+        let scope = document_scope_key("account", "chat", "test");
+        for intent in [
+            DestinationForFile::SaveAs,
+            DestinationForFile::PreviewPdf,
+            DestinationForFile::Downloads,
+            DestinationForFile::Clipboard,
+        ] {
+            let mut transfers = DocumentTransfers::default();
+            let (old, _) = transfers.begin(&scope, intent).unwrap();
+            assert!(transfers.begin(&scope, DestinationForFile::Cache).is_none());
+            assert!(transfers.finish(&scope, old, true));
+            assert_eq!(transfers.rows[&scope].phase, FilePhase::Failed);
+            let (new, _) = transfers.begin(&scope, DestinationForFile::Cache).unwrap();
+            assert_ne!(new, old);
+            assert_eq!(
+                transfers.rows[&scope].destination,
+                DestinationForFile::Cache
+            );
+            assert!(!transfers.saving(&scope, old));
+            assert!(!transfers.finish(&scope, old, true));
+            assert!(transfers.saving(&scope, new));
+            assert!(transfers.finish(&scope, new, false));
+            assert!(transfers.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_explicit_retry_restores_the_failed_action() {
+        let scope = document_scope_key("account", "chat", "test");
+        let mut transfers = DocumentTransfers::default();
+        let (id, _) = transfers.begin(&scope, DestinationForFile::SaveAs).unwrap();
+        assert!(transfers.saving(&scope, id));
+        assert!(transfers.finish(&scope, id, true));
+        assert_eq!(
+            transfers.dismiss(&scope, id),
+            Some(DestinationForFile::SaveAs)
+        );
+        assert_eq!(transfers.dismiss(&scope, id), None);
+    }
+
+    #[test]
+    fn download_cancel_cannot_interrupt_a_committed_write_or_a_sibling() {
+        let a = document_scope_key("|", "first", "file");
+        let b = document_scope_key("account", "second", "file");
+        let hydrated = document_scope_key("account", "first", "file");
+        let mut transfers = DocumentTransfers::default();
+        let (first, mut cancel) = transfers.begin(&a, DestinationForFile::Downloads).unwrap();
+        assert_eq!(transfers.key(&hydrated), a);
+        assert!(
+            transfers
+                .begin(&hydrated, DestinationForFile::Cache)
+                .is_none()
+        );
+        let (second, _) = transfers.begin(&b, DestinationForFile::Downloads).unwrap();
+        transfers.dismiss(&a, first);
+        assert_eq!(cancel.try_recv(), Ok(()));
+        assert!(!transfers.saving(&a, first));
+        assert!(transfers.saving(&b, second));
+        transfers.dismiss(&b, second);
+        assert_eq!(transfers.rows[&b].phase, FilePhase::Saving);
+        transfers.clear();
+        let (fresh, _) = transfers.begin(&b, DestinationForFile::Cache).unwrap();
+        assert_ne!(fresh, second);
+        assert!(!transfers.finish(&b, second, false));
+    }
 
     #[test]
     fn regression_193_same_message_id_isolated_by_account_and_chat() {
@@ -2589,7 +4177,7 @@ pub(crate) struct HubTile {
     /// Where the small preview of a photo not yet downloaded is kept.
     pub preview_key: Option<String>,
     pub video: bool,
-    pub kind: velo_core::MediaType,
+
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -2619,8 +4207,16 @@ impl WhatsAppApp {
     /// The newest photos, videos and stickers across every chat, for the
     /// Media hub, filtered by chat name. Only what is loaded and here is
     /// drawn; a picture not yet downloaded shows as a tile to open.
-    pub(crate) fn media_hub(&self, query: &str, limit: usize, cx: &App) -> Vec<HubTile> {
+    pub(crate) fn media_hub(
+        &self,
+        query: &str,
+        kind: Option<&MediaType>,
+        page: usize,
+        per_page: usize,
+        cx: &App,
+    ) -> (Vec<HubTile>, usize) {
         let query = query.trim().to_lowercase();
+        let labs = crate::labs::current();
         let mut found: Vec<(
             &chrono::DateTime<chrono::Utc>,
             &Chat,
@@ -2629,35 +4225,78 @@ impl WhatsAppApp {
             .chats
             .iter()
             // Status updates are not a chat's media, and would bury it.
-            .filter(|chat| chat.jid != "status@broadcast")
-            .filter(|chat| query.is_empty() || chat.name.to_lowercase().contains(&query))
+            .filter(|chat| chat.jid != "status@broadcast" && !labs.is_hidden(&chat.jid))
             .flat_map(|chat| {
+                let q = query.as_str();
+                let all = q.is_empty() || chat.name.to_lowercase().contains(q);
                 chat.messages
                     .iter()
-                    .filter(|m| !m.revoked)
-                    .filter(|m| {
-                        m.media.as_ref().is_some_and(|media| {
-                            matches!(
-                                media.media_type,
-                                velo_core::MediaType::Image
-                                    | velo_core::MediaType::Video
-                                    | velo_core::MediaType::Sticker
-                            )
-                        })
+                    .filter(move |m| {
+                        !m.revoked
+                            && !crate::labs::hidden_by_delete(m)
+                            && m.media.as_ref().is_some_and(|media| {
+                                matches!(
+                                    media.media_type,
+                                    MediaType::Image | MediaType::Video | MediaType::Sticker
+                                ) && kind.is_none_or(|k| *k == media.media_type)
+                                    && (all
+                                        || media
+                                            .caption
+                                            .as_ref()
+                                            .is_some_and(|v| v.to_lowercase().contains(q))
+                                        || media
+                                            .file_name
+                                            .as_ref()
+                                            .is_some_and(|v| v.to_lowercase().contains(q)))
+                            })
                     })
                     .map(move |m| (&m.timestamp, chat.as_ref(), m))
             })
             .collect();
-        found.sort_by(|a, b| b.0.cmp(a.0));
-        found
+        // Partition first to avoid sorting thousands of off-page attachments.
+        let newest = |a: &(
+            &chrono::DateTime<chrono::Utc>,
+            &Chat,
+            &velo_core::ChatMessage,
+        ),
+                      b: &(
+            &chrono::DateTime<chrono::Utc>,
+            &Chat,
+            &velo_core::ChatMessage,
+        )| {
+            b.0.cmp(a.0)
+                .then_with(|| a.1.jid.cmp(&b.1.jid))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        };
+        let total = found.len();
+        let start = page.saturating_mul(per_page);
+        let limit = start.saturating_add(per_page);
+        if found.len() > limit {
+            found.select_nth_unstable_by(limit, newest);
+            found.truncate(limit);
+        }
+        if start > 0 && start < found.len() {
+            found.select_nth_unstable_by(start, newest);
+        }
+        let mut page = found.into_iter().skip(start).collect::<Vec<_>>();
+        page.sort_unstable_by(newest);
+        let tiles = page
             .into_iter()
-            .take(limit)
             .map(|(_, chat, message)| {
                 let media = message.media.as_ref();
                 let source = media
-                    .filter(|media| !media.data.is_empty())
+                    .filter(|media| {
+                        !media.data.is_empty()
+                            && (media.media_type != MediaType::Video || media.data_is_preview)
+                    })
                     .and_then(|media| self.get_decoded_image(&message.id, media, cx))
-                    .map(|image| image.source(false));
+                    .map(|image| {
+                        if media.is_some_and(|m| m.data_is_preview) {
+                            image.preview_source(true)
+                        } else {
+                            image.tile_source(true)
+                        }
+                    });
                 HubTile {
                     chat_jid: chat.jid.clone(),
                     chat_name: crate::app::chat_row::display_name(
@@ -2668,11 +4307,12 @@ impl WhatsAppApp {
                     source,
                     preview_key: media.and_then(|m| m.preview_cache_key.clone()),
                     video: media.is_some_and(|m| m.media_type == velo_core::MediaType::Video),
-                    kind: media.map_or(velo_core::MediaType::Image, |m| m.media_type.clone()),
+
                     at: message.timestamp,
                 }
             })
-            .collect()
+            .collect();
+        (tiles, total)
     }
 }
 

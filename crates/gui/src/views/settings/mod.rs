@@ -9,6 +9,7 @@ mod devices;
 mod labs;
 mod panes;
 
+use crate::theme::liquid_glass::LiquidSurface as _;
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
@@ -51,12 +52,15 @@ pub fn render_settings_view(
     div()
         .size_full()
         .flex()
-        .bg(cx.theme().background)
+        .when(!crate::theme::liquid_glass::active(cx), |el| {
+            el.bg(cx.theme().background)
+        })
         .when(!is_mobile, |el| {
             el.child(render_nav(section, account, entity.clone(), metrics, cx))
         })
         .child(
             parts::detail_stack()
+                .glass_pane(cx.theme().background, cx)
                 .child(render_header(
                     section,
                     is_mobile,
@@ -105,9 +109,7 @@ fn render_nav(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .bg(cx.theme().sidebar)
-        .border_r_1()
-        .border_color(cx.theme().border)
+        .bg(crate::theme::material::panel(cx, cx.theme().sidebar))
         .child(
             div()
                 .h(metrics.sidebar_header_height())
@@ -175,7 +177,7 @@ fn render_profile(
         .mb(metrics.space_lg())
         .p(metrics.space_lg())
         .rounded(metrics.radius_lg())
-        .bg(cx.theme().secondary)
+        .glass_card(cx.theme().secondary, cx)
         .child(
             crate::components::Avatar::new(
                 account.name.clone(),

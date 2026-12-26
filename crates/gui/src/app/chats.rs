@@ -51,7 +51,7 @@ impl ChatFilter {
         match self {
             Self::All => crate::tr!(All),
             Self::Unread => crate::tr!(Unread),
-            Self::Personal => "Personal",
+            Self::Personal => crate::tr!(Personal),
             Self::Groups => crate::tr!(Groups),
             Self::Archived => crate::tr!(Archived),
         }
@@ -220,6 +220,7 @@ impl WhatsAppApp {
                         && crate::platform::application_is_active()
                         && self.visible_chat.as_deref() == Some(jid.as_str())
                     {
+                        self.capture_open_unread(&jid);
                         Arc::make_mut(&mut self.chats[at]).mark_as_read();
                     }
                     // The read a row without messages could not bound. Spent
@@ -993,21 +994,27 @@ mod tests {
             .collect();
         let query = "contact 9";
 
-        let started = wacore::time::Instant::now();
-        let mut kept = 0;
-        for _ in 0..PASSES {
-            kept += chats
-                .iter()
-                .filter(|chat| {
-                    chat.name.to_lowercase().contains(query)
-                        || chat.jid.to_lowercase().contains(query)
-                })
-                .count();
+        for early in [false, true] {
+            let started = wacore::time::Instant::now();
+            for _ in 0..PASSES {
+                let rows: Vec<_> = chats
+                    .iter()
+                    .filter(|chat| {
+                        !early || super::super::chat_row::matches_query(chat, false, query)
+                    })
+                    .map(|chat| ChatRow::new(chat, None, None, false))
+                    .filter(|row| {
+                        early
+                            || crate::utils::contains_ignore_case(&row.name, query)
+                            || crate::utils::contains_ignore_case(&row.jid, query)
+                    })
+                    .collect();
+                assert_eq!(rows.len(), 111);
+            }
+            println!(
+                "{CHATS} chats, early filter {early}, per pass {:?}",
+                started.elapsed() / PASSES as u32
+            );
         }
-        let elapsed = started.elapsed();
-        println!(
-            "{CHATS} chats, {PASSES} passes: {elapsed:?} ({:?} per pass, {kept} kept)",
-            elapsed / PASSES as u32
-        );
     }
 }

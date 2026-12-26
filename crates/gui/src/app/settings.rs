@@ -89,6 +89,40 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    fn save_theme(&mut self, write: impl FnOnce(&ThemeSettings) -> Result<String, String>) {
+        self.save_choice(
+            |saved, draft| {
+                saved.preset = draft.preset;
+                saved.palette = draft.palette;
+                saved.follow_system = draft.follow_system;
+            },
+            write,
+        );
+    }
+
+    // Persist just the clicked appearance choice. Revert must still undo
+    // unrelated edits, and a failed write must leave a retryable draft.
+    fn save_choice(
+        &mut self,
+        change: impl FnOnce(&mut ThemeSettings, &ThemeSettings),
+        write: impl FnOnce(&ThemeSettings) -> Result<String, String>,
+    ) {
+        let mut saved = self.original.clone();
+        change(&mut saved, &self.draft);
+        if saved.preset != self.original.preset {
+            saved.remember_preset();
+        }
+        match write(&saved) {
+            Ok(_) => {
+                saved.problems.clear();
+                self.draft.problems.clear();
+                self.draft.recent.clone_from(&saved.recent);
+                self.original = saved;
+            }
+            Err(err) => self.draft.problems = vec![crate::tr!(save_failed, err)],
+        }
+    }
+
     pub fn new(current: ThemeSettings) -> Self {
         Self {
             section: SettingsSection::default(),
@@ -104,7 +138,14 @@ impl SettingsState {
             || self.draft.preset != self.original.preset
             || self.draft.density != self.original.density
             || self.draft.font_size != self.original.font_size
+            || self.draft.message_scale != self.original.message_scale
             || self.draft.language != self.original.language
+            || self.draft.wallpaper != self.original.wallpaper
+            || self.draft.motion != self.original.motion
+            || self.draft.reduce_transparency != self.original.reduce_transparency
+            || self.draft.follow_system != self.original.follow_system
+            || self.draft.light_theme != self.original.light_theme
+            || self.draft.dark_theme != self.original.dark_theme
     }
 
     /// Where the theme document is kept, for the pane that names it.
@@ -352,11 +393,11 @@ impl Settings {
             let carried = is_classic(settings.draft.preset)
                 .then(|| Accent::of(&settings.draft.palette, settings.draft.preset.is_dark()))
                 .flatten();
-            settings.draft.preset = preset;
-            settings.draft.palette = preset.palette();
+            settings.draft.choose_preset(preset);
             if let Some(accent) = carried.filter(|_| is_classic(preset)) {
                 accent.apply(&mut settings.draft.palette, preset.is_dark());
             }
+            settings.save_theme(crate::theme::config::save);
         }
         self.apply_draft(window, cx);
     }
@@ -370,6 +411,7 @@ impl Settings {
         if let Some(settings) = &mut self.open {
             let dark = settings.draft.preset.is_dark();
             accent.apply(&mut settings.draft.palette, dark);
+            settings.save_theme(crate::theme::config::save);
         }
         self.apply_draft(window, cx);
     }
@@ -398,6 +440,66 @@ impl Settings {
         self.apply_draft(window, cx);
     }
 
+    pub(super) fn set_reduce_transparency(
+        &mut self,
+        reduce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &mut self.open {
+            settings.draft.reduce_transparency = reduce;
+        }
+        self.apply_draft(window, cx);
+    }
+
+    pub(super) fn set_follow_system(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &mut self.open {
+            settings.draft.follow_system = on;
+            settings.save_choice(
+                |saved, draft| saved.follow_system = draft.follow_system,
+                crate::theme::config::save,
+            );
+        }
+        self.apply_draft(window, cx);
+    }
+
+    pub(super) fn set_light_theme(
+        &mut self,
+        preset: crate::theme::Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &mut self.open {
+            settings.draft.light_theme = preset;
+            settings.save_choice(
+                |saved, draft| saved.light_theme = draft.light_theme,
+                crate::theme::config::save,
+            );
+        }
+        self.apply_draft(window, cx);
+    }
+
+    pub(super) fn set_dark_theme(
+        &mut self,
+        preset: crate::theme::Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &mut self.open {
+            settings.draft.dark_theme = preset;
+            settings.save_choice(
+                |saved, draft| saved.dark_theme = draft.dark_theme,
+                crate::theme::config::save,
+            );
+        }
+        self.apply_draft(window, cx);
+    }
+
     pub(super) fn set_motion(
         &mut self,
         motion: crate::motion::MotionLevel,
@@ -418,7 +520,27 @@ impl Settings {
     ) {
         if let Some(settings) = &mut self.open {
             settings.draft.wallpaper = wallpaper;
+            settings.save_choice(
+                |saved, draft| saved.wallpaper = draft.wallpaper,
+                crate::theme::config::save,
+            );
         }
+        self.apply_draft(window, cx);
+    }
+
+    pub(super) fn set_message_scale(
+        &mut self,
+        scale: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = &mut self.open else {
+            return;
+        };
+        if settings.draft.message_scale == scale || !config::MESSAGE_SCALES.contains(&scale) {
+            return;
+        }
+        settings.draft.message_scale = scale;
         self.apply_draft(window, cx);
     }
 
@@ -443,15 +565,17 @@ impl Settings {
 
     /// Install the draft theme so the window shows the change while it is
     /// being chosen.
-    pub(super) fn apply_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(settings) = &self.open else {
             return;
         };
         let draft = settings.draft.clone();
         crate::theme::install(draft, cx);
         // The base font is the rem reference, so frames already laid out
-        // against the old one are stale.
-        window.refresh();
+        // against the old one are stale. Refresh every window: the tokens
+        // are global, and a second window would otherwise keep the previous
+        // palette until something else painted it.
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -497,14 +621,14 @@ impl Settings {
     }
 
     /// Re-read `theme.json` from disk, discarding the draft.
-    pub(super) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let loaded = crate::theme::config::load();
         crate::theme::install(loaded.clone(), cx);
         if let Some(settings) = &mut self.open {
             settings.draft = loaded.clone();
             settings.original = loaded;
         }
-        window.refresh();
+        cx.refresh_windows();
         cx.notify();
     }
 }
@@ -707,6 +831,7 @@ impl WhatsAppApp {
             }
             let _ = entity.update(cx, |app, cx| {
                 app.avatar_manager.clear();
+                app.auto_download_attempts.clear();
                 app.last_avatar_window_fingerprint = None;
                 crate::session::clear_image_sources();
                 app.refresh_storage_usage(cx);
@@ -719,6 +844,23 @@ impl WhatsAppApp {
 
 /// The presets the accent picker is offered for: the ones whose accent is
 /// the messenger green, which the accents were measured against.
+/// Whether Appearance offers the accent picker.
+///
+/// Accents live on the Classic presets. While following the system they still
+/// belong to the manual Classic palette and travel onto a Classic slot, so the
+/// picker stays available whenever the theme on screen is Classic and that
+/// carry can happen. A non-Classic manual theme has nowhere to store an accent
+/// without rewriting its own colours.
+pub(crate) fn shows_accents(draft: &ThemeSettings, drawn: crate::theme::Preset) -> bool {
+    is_classic(drawn) && (!draft.follow_system || is_classic(draft.preset))
+}
+
+/// The preset Appearance is drawing, which differs from the manual choice
+/// while the system is being followed.
+pub(crate) fn drawn_preset(draft: &ThemeSettings, system_dark: bool) -> crate::theme::Preset {
+    draft.effective(system_dark).preset
+}
+
 pub(crate) fn is_classic(preset: crate::theme::Preset) -> bool {
     matches!(
         preset,
@@ -783,6 +925,98 @@ mod tests {
     }
 
     #[test]
+    fn theme_click_roundtrips_palette_and_recent_without_saving_text_size() {
+        let mut state = SettingsState::new(ThemeSettings::default());
+        let font = state.original.font_size;
+        state.draft.font_size += 2.;
+        state.draft.preset = Preset::TokyoNightLight;
+        state.draft.palette = state.draft.preset.palette();
+        state.save_theme(|saved| {
+            let restored = ThemeSettings::resolve(&saved.to_file());
+            assert_eq!(restored.preset, Preset::TokyoNightLight);
+            assert_eq!(restored.palette, Preset::TokyoNightLight.palette());
+            assert_eq!(restored.font_size, font);
+            assert_eq!(restored.recent.first(), Some(&Preset::TokyoNightLight));
+            Ok("memory".into())
+        });
+        state.draft.font_size = font;
+        assert!(!state.is_dirty());
+    }
+
+    #[test]
+    fn wallpaper_click_preserves_other_drafts_and_retries_failed_writes() {
+        let mut state = SettingsState::new(ThemeSettings::default());
+        let initial = state.original.wallpaper;
+        state.draft.font_size += 2.;
+        state.draft.wallpaper = crate::theme::wallpaper::Wallpaper::BlueTide;
+        let change =
+            |saved: &mut ThemeSettings, draft: &ThemeSettings| saved.wallpaper = draft.wallpaper;
+        state.save_choice(change, |_| Err("read only".into()));
+        assert_eq!(state.original.wallpaper, initial);
+        assert!(!state.draft.problems.is_empty());
+        let font = state.original.font_size;
+        state.save_choice(change, |saved| {
+            assert_eq!(saved.font_size, font);
+            Ok("memory".into())
+        });
+        assert_eq!(state.original.wallpaper, state.draft.wallpaper);
+        assert!(state.draft.problems.is_empty());
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn follow_system_choices_are_dirty_and_saved_alone() {
+        use crate::theme::Preset;
+        let mut state = SettingsState::new(ThemeSettings::default());
+        state.draft.follow_system = true;
+        state.draft.dark_theme = Preset::Nord;
+        assert!(state.is_dirty());
+        let mut written = None;
+        state.save_choice(
+            |saved, draft| saved.follow_system = draft.follow_system,
+            |s| {
+                written = Some(s.clone());
+                Ok(String::new())
+            },
+        );
+        let written = written.unwrap();
+        assert!(written.follow_system);
+        assert_eq!(written.dark_theme, Preset::ClassicDark);
+    }
+
+    #[test]
+    fn saving_a_picked_preset_also_saves_follow_off() {
+        use crate::theme::Preset;
+        let mut state = SettingsState::new(ThemeSettings {
+            follow_system: true,
+            ..ThemeSettings::default()
+        });
+        state.draft.choose_preset(Preset::Nord);
+        let mut written = None;
+        state.save_theme(|s| {
+            written = Some(s.clone());
+            Ok(String::new())
+        });
+        let written = written.unwrap();
+        assert_eq!(written.preset, Preset::Nord);
+        assert!(!written.follow_system);
+    }
+
+    #[test]
+    fn accent_picker_follows_the_drawn_classic_theme() {
+        use crate::theme::Preset;
+        let mut draft = ThemeSettings::default();
+        assert!(shows_accents(&draft, draft.preset));
+        draft.follow_system = true;
+        assert!(shows_accents(&draft, Preset::ClassicLight));
+        assert!(shows_accents(&draft, Preset::ClassicDark));
+        assert!(!shows_accents(&draft, Preset::Nord));
+        draft.preset = Preset::Dracula;
+        draft.palette = Preset::Dracula.palette();
+        assert!(!shows_accents(&draft, Preset::ClassicDark));
+    }
+
+    #[test]
     fn a_fresh_draft_is_clean() {
         assert!(!SettingsState::new(ThemeSettings::default()).is_dirty());
     }
@@ -792,6 +1026,10 @@ mod tests {
         for mutate in [
             (|s: &mut SettingsState| s.draft.density = Density::Compact) as fn(&mut SettingsState),
             |s: &mut SettingsState| s.draft.font_size = 18.0,
+            |s: &mut SettingsState| s.draft.motion = crate::motion::MotionLevel::Off,
+            |s: &mut SettingsState| s.draft.wallpaper = crate::theme::wallpaper::Wallpaper::Plain,
+            |s: &mut SettingsState| s.draft.reduce_transparency = true,
+            |s: &mut SettingsState| s.draft.message_scale = 110,
             |s: &mut SettingsState| s.draft.language = crate::i18n::Language::Portuguese,
             |s: &mut SettingsState| s.draft.preset = Preset::TokyoNightLight,
             |s: &mut SettingsState| s.draft.palette.primary = crate::theme::Rgb::new(0xff00ff),

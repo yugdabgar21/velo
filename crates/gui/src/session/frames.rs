@@ -175,6 +175,24 @@ impl<'a> Frames<'a> {
                     let _ = tx.send(result);
                 }
             }
+            DaemonMessage::GroupInvitePreview { id, result } => {
+                if let Some(Awaiting::GroupInvitePreview(tx)) = take_pending(self.pending, id) {
+                    let _ = tx.send(result);
+                }
+            }
+            DaemonMessage::ChannelInvitePreview { id, result } => {
+                if let Some(Awaiting::ChannelInvitePreview(tx)) = take_pending(self.pending, id) {
+                    let _ = tx.send(result);
+                }
+            }
+            DaemonMessage::OpenLink { url } => {
+                self.publish(FromDaemon::OpenLink(url))?;
+            }
+            DaemonMessage::InviteJoined { id, result } => {
+                if let Some(Awaiting::InviteJoined(tx)) = take_pending(self.pending, id) {
+                    let _ = tx.send(result);
+                }
+            }
             DaemonMessage::MessageInfo { id, result } => {
                 if let Some(Awaiting::MessageInfo(tx)) = take_pending(self.pending, id) {
                     let _ = tx.send(result);
@@ -187,6 +205,11 @@ impl<'a> Frames<'a> {
             }
             DaemonMessage::FileMatches { id, result } => {
                 if let Some(Awaiting::FileMatches(tx)) = take_pending(self.pending, id) {
+                    let _ = tx.send(result);
+                }
+            }
+            DaemonMessage::GroupResult { id, result } => {
+                if let Some(Awaiting::GroupResult(tx)) = take_pending(self.pending, id) {
                     let _ = tx.send(result);
                 }
             }
@@ -298,12 +321,34 @@ impl<'a> Frames<'a> {
                     archived,
                 })?;
             }
+            DaemonMessage::Channels { id, channels } => match take_pending(self.pending, id) {
+                Some(Awaiting::Channels(tx)) => {
+                    let _ = tx.send(Ok(channels));
+                }
+                Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected channel list")),
+                None => debug!("a channel list arrived for {id}, which nobody is waiting on"),
+            },
+            DaemonMessage::Channel { id, channel } => match take_pending(self.pending, id) {
+                Some(Awaiting::Channel(tx)) => {
+                    let _ = tx.send(Ok(channel));
+                }
+                Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected channel")),
+                None => debug!("a channel arrived for {id}, which nobody is waiting on"),
+            },
             DaemonMessage::GroupMembers { id, roster } => {
                 if take_pending(self.pending, id).is_none() {
                     debug!("a group's members arrived for {id}, which nobody is waiting on");
                     return ControlFlow::Continue(());
                 }
                 self.publish(FromDaemon::Members(roster))?;
+            }
+            DaemonMessage::DownloadProgress { id, attempt, bytes } => {
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(Awaiting::Download(result, Some(progress))) = pending.get(&id)
+                    && !result.is_closed()
+                {
+                    progress.send_replace((attempt, bytes));
+                }
             }
             DaemonMessage::Downloaded { id, key } => {
                 let Some(waiting) = take_pending(self.pending, id) else {
@@ -314,7 +359,7 @@ impl<'a> Frames<'a> {
                 // and the page's only copy of it. See `MediaCache::read_once`.
                 let bytes = self.media.read_once(&key);
                 match waiting {
-                    Awaiting::Download(tx) => {
+                    Awaiting::Download(tx, _) => {
                         // Not offered as a retry, though it reads like one:
                         // the daemon holds these bytes under this key, so
                         // asking again is answered from its cache without
@@ -400,6 +445,7 @@ impl<'a> Frames<'a> {
             DaemonMessage::ShowWindow => self.publish(FromDaemon::ShowWindow)?,
             DaemonMessage::OpenChat { jid } => self.publish(FromDaemon::OpenChat(jid))?,
             DaemonMessage::HideWindow => self.publish(FromDaemon::HideWindow)?,
+            DaemonMessage::Quit => self.publish(FromDaemon::Quit)?,
             // The id the module claimed, which is the daemon's answer and not
             // this window's guess at the file name it sent.
             DaemonMessage::PluginInstalled { id, plugin } => match take_pending(self.pending, id) {

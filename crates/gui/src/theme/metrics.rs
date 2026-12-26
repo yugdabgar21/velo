@@ -146,7 +146,24 @@ impl fmt::Display for UnknownDensityError {
 
 impl std::error::Error for UnknownDensityError {}
 
-/// A resolved scale: one base font, one density.
+/// Leave headroom for vowel signs and stacked marks in the same paragraph.
+/// Called when parsing a message, never in the timeline's paint loop.
+pub(crate) fn message_leading(text: &str) -> f32 {
+    if !text.is_ascii()
+        && text.chars().any(|ch| {
+            matches!(ch,
+                '\u{0590}'..='\u{0fff}'
+                | '\u{1cd0}'..='\u{1cff}' | '\u{a8e0}'..='\u{a8ff}'
+            )
+        })
+    {
+        1.56
+    } else {
+        1.42
+    }
+}
+
+/// A resolved scale: fitted base font, density and message zoom.
 ///
 /// Cheap to copy, and copied rather than borrowed so render helpers can take
 /// it by value and stay `use<>`-free of `cx`'s lifetime.
@@ -154,6 +171,7 @@ impl std::error::Error for UnknownDensityError {}
 pub struct Metrics {
     rem_size: f32,
     density: Density,
+    pub(super) message_scale: u16,
 }
 
 impl Default for Metrics {
@@ -178,7 +196,18 @@ impl Metrics {
                 REFERENCE_REM
             },
             density,
+            message_scale: 100,
         }
+    }
+
+    pub(crate) fn with_message_scale(mut self, percent: u16) -> Self {
+        self.message_scale = percent;
+        self
+    }
+
+    /// Message copy and captions. Metadata and controls keep the interface scale.
+    pub fn text_message(&self) -> Pixels {
+        self.text_body() * (f32::from(self.message_scale) / 100.0)
     }
 
     /// The scale a window of this size can carry, from the base font the user
@@ -277,17 +306,19 @@ tokens! {
     /// Chips, ticks, small inline surfaces.
     radius_sm = scaled(8.0);
     /// Fields, icon buttons, thumbnails.
-    radius_md = scaled(10.0);
+    radius_md = scaled(12.0);
     /// Message bubbles and panels.
     radius_lg = scaled(12.0);
     /// Floating cards: the call card, dialogs.
-    radius_xl = scaled(14.0);
+    radius_xl = scaled(16.0);
     /// A message bubble: rounder than a panel, the soft pill-like shape
     /// Signal's conversation uses, so a short reply reads as a bubble rather
     /// than a card.
     radius_bubble = scaled(18.0);
     /// The tight corner that marks the authored side of a bubble.
-    radius_bubble_tail = scaled(4.0);
+    radius_bubble_tail = scaled(9.0);
+    /// Floating message field and its inset highlight.
+    composer_radius = dense(30.0);
 
     // ---- type ---------------------------------------------------------
     //
@@ -539,9 +570,9 @@ tokens! {
     media_max_size = scaled(300.0);
     media_max_size_compact = scaled(280.0);
 
-    /// A sticker's square canvas, independent of encoded or declared size.
-    /// Retains the existing 300px nominal media size at the reference rem.
-    sticker_size = scaled(300.0);
+    /// A sticker's square canvas, compact like WhatsApp Web rather than
+    /// matching full-size photo/GIF bubbles.
+    sticker_size = scaled(160.0);
 
     // ---- other --------------------------------------------------------
 
@@ -567,6 +598,18 @@ impl Metrics {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn message_zoom_composes_with_window_fit_without_resizing_controls() {
+        for density in [Density::Compact, Density::Comfortable] {
+            let ui = Metrics::new(13.0, density);
+            assert_eq!(ui.text_message(), ui.text_body());
+            let zoom = ui.with_message_scale(150);
+            assert_eq!(zoom.text_message(), ui.text_body() * 1.5);
+            assert_eq!(zoom.text_meta(), ui.text_meta());
+            assert_eq!(zoom.touch_target(), ui.touch_target());
+        }
+    }
 
     /// A step in the scale that is not a step is a lie in a token name: the
     /// hierarchy between "a name in a header" and "body copy" then exists only

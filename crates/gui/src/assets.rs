@@ -24,6 +24,149 @@ pub struct CustomIcons;
 #[include = "icons/**/*.svg"]
 struct ComponentIcons;
 
+// Serve fixed resource names through GPUI's image cache on every target.
+// include_bytes keeps debug builds independent of the launch directory too.
+const PREVIEWS: [(&str, &[u8]); 16] = [
+    (
+        "wallpapers/previews/lagoon-fold.jpg",
+        include_bytes!("../assets/wallpapers/previews/lagoon-fold.jpg"),
+    ),
+    (
+        "wallpapers/previews/orchid-silk.jpg",
+        include_bytes!("../assets/wallpapers/previews/orchid-silk.jpg"),
+    ),
+    (
+        "wallpapers/previews/alpine-dawn.jpg",
+        include_bytes!("../assets/wallpapers/previews/alpine-dawn.jpg"),
+    ),
+    (
+        "wallpapers/previews/pacific-mist.jpg",
+        include_bytes!("../assets/wallpapers/previews/pacific-mist.jpg"),
+    ),
+    (
+        "wallpapers/previews/solar-bloom.jpg",
+        include_bytes!("../assets/wallpapers/previews/solar-bloom.jpg"),
+    ),
+    (
+        "wallpapers/previews/lunar-eclipse.jpg",
+        include_bytes!("../assets/wallpapers/previews/lunar-eclipse.jpg"),
+    ),
+    (
+        "wallpapers/previews/aurora-veil.jpg",
+        include_bytes!("../assets/wallpapers/previews/aurora-veil.jpg"),
+    ),
+    (
+        "wallpapers/previews/ocean-glass.jpg",
+        include_bytes!("../assets/wallpapers/previews/ocean-glass.jpg"),
+    ),
+    (
+        "wallpapers/previews/liquid-mercury.jpg",
+        include_bytes!("../assets/wallpapers/previews/liquid-mercury.jpg"),
+    ),
+    (
+        "wallpapers/previews/midnight-blue.jpg",
+        include_bytes!("../assets/wallpapers/previews/midnight-blue.jpg"),
+    ),
+    (
+        "wallpapers/previews/sunset-coast.jpg",
+        include_bytes!("../assets/wallpapers/previews/sunset-coast.jpg"),
+    ),
+    (
+        "wallpapers/previews/northern-lights.jpg",
+        include_bytes!("../assets/wallpapers/previews/northern-lights.jpg"),
+    ),
+    (
+        "wallpapers/previews/soft-mesh.jpg",
+        include_bytes!("../assets/wallpapers/previews/soft-mesh.jpg"),
+    ),
+    (
+        "wallpapers/previews/deep-space.jpg",
+        include_bytes!("../assets/wallpapers/previews/deep-space.jpg"),
+    ),
+    (
+        "wallpapers/previews/frosted-peaks.jpg",
+        include_bytes!("../assets/wallpapers/previews/frosted-peaks.jpg"),
+    ),
+    (
+        "wallpapers/previews/liquid-ribbons.jpg",
+        include_bytes!("../assets/wallpapers/previews/liquid-ribbons.jpg"),
+    ),
+];
+const WALLPAPERS: [(&str, &[u8]); 18] = [
+    (
+        "wallpapers/lagoon-fold.jpg",
+        include_bytes!("../assets/wallpapers/lagoon-fold.jpg"),
+    ),
+    (
+        "wallpapers/orchid-silk.jpg",
+        include_bytes!("../assets/wallpapers/orchid-silk.jpg"),
+    ),
+    (
+        "wallpapers/alpine-dawn.jpg",
+        include_bytes!("../assets/wallpapers/alpine-dawn.jpg"),
+    ),
+    (
+        "wallpapers/pacific-mist.jpg",
+        include_bytes!("../assets/wallpapers/pacific-mist.jpg"),
+    ),
+    (
+        "wallpapers/solar-bloom.jpg",
+        include_bytes!("../assets/wallpapers/solar-bloom.jpg"),
+    ),
+    (
+        "wallpapers/lunar-eclipse.jpg",
+        include_bytes!("../assets/wallpapers/lunar-eclipse.jpg"),
+    ),
+    (
+        "wallpapers/aurora-veil.jpg",
+        include_bytes!("../assets/wallpapers/aurora-veil.jpg"),
+    ),
+    (
+        "wallpapers/ocean-glass.jpg",
+        include_bytes!("../assets/wallpapers/ocean-glass.jpg"),
+    ),
+    (
+        "wallpapers/liquid-mercury.jpg",
+        include_bytes!("../assets/wallpapers/liquid-mercury.jpg"),
+    ),
+    (
+        "wallpapers/midnight-blue.jpg",
+        include_bytes!("../assets/wallpapers/midnight-blue.jpg"),
+    ),
+    (
+        "wallpapers/sunset-coast.jpg",
+        include_bytes!("../assets/wallpapers/sunset-coast.jpg"),
+    ),
+    (
+        "wallpapers/northern-lights.jpg",
+        include_bytes!("../assets/wallpapers/northern-lights.jpg"),
+    ),
+    (
+        "wallpapers/soft-mesh.jpg",
+        include_bytes!("../assets/wallpapers/soft-mesh.jpg"),
+    ),
+    (
+        "wallpapers/deep-space.jpg",
+        include_bytes!("../assets/wallpapers/deep-space.jpg"),
+    ),
+    (
+        "wallpapers/frosted-peaks.jpg",
+        include_bytes!("../assets/wallpapers/frosted-peaks.jpg"),
+    ),
+    (
+        "wallpapers/liquid-ribbons.jpg",
+        include_bytes!("../assets/wallpapers/liquid-ribbons.jpg"),
+    ),
+    (
+        "wallpapers/blue-tide.jpg",
+        include_bytes!("../assets/wallpapers/blue-tide.jpg"),
+    ),
+    (
+        "wallpapers/golden-coast.jpg",
+        include_bytes!("../assets/wallpapers/golden-coast.jpg"),
+    ),
+];
+
 /// Combined asset source that first checks our custom icons,
 /// then falls back to gpui-component's set.
 pub struct Assets;
@@ -57,6 +200,13 @@ impl AssetSource for Assets {
             return Ok(None);
         }
 
+        if let Some((_, data)) = WALLPAPERS
+            .iter()
+            .chain(&PREVIEWS)
+            .find(|(name, _)| *name == path)
+        {
+            return Ok(Some(Cow::Borrowed(*data)));
+        }
         // First try our custom icons
         if let Some(data) = CustomIcons::get(path) {
             return Ok(Some(data.data));
@@ -72,6 +222,13 @@ impl AssetSource for Assets {
             .filter_map(|p| p.starts_with(path).then(|| p.into()))
             .collect();
 
+        items.extend(
+            WALLPAPERS
+                .iter()
+                .chain(&PREVIEWS)
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
         if let Ok(component_items) = fallback_list(path) {
             for item in component_items {
                 if !items.contains(&item) {
@@ -87,6 +244,28 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_picker_paths_decode_offline() {
+        let listed = Assets.list("wallpapers/").unwrap();
+        let paths: Vec<_> = crate::theme::wallpaper::Wallpaper::ALL
+            .into_iter()
+            .filter_map(|w| w.image())
+            .collect();
+        assert_eq!(paths.len(), WALLPAPERS.len());
+        for (preview, _) in PREVIEWS {
+            assert!(paths.contains(&preview.replace("previews/", "").as_str()));
+            let data = Assets.load(preview).unwrap().unwrap();
+            let image = image::load_from_memory(&data).unwrap();
+            assert_eq!((image.width(), image.height()), (240, 150));
+        }
+        for path in paths {
+            assert!(listed.iter().any(|entry| entry.as_ref() == path));
+            let data = Assets.load(path).unwrap().unwrap();
+            let image = image::load_from_memory(&data).unwrap();
+            assert!(image.width() >= 1400 && image.height() >= 900);
+        }
+    }
 
     #[test]
     fn upstream_icons_load_through_the_fallback() {

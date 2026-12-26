@@ -14,6 +14,12 @@ pub use wacore::types::presence::ReceiptType;
 #[serde(rename_all = "snake_case")]
 pub enum UploadPhase {
     Uploading,
+    /// Bytes read by the HTTP client, including encryption overhead.
+    Body {
+        attempt: u32,
+        bytes: u64,
+        total: u64,
+    },
     Cancelled,
     Submitted,
 }
@@ -350,6 +356,18 @@ pub enum UiEvent {
     /// Control events were lost. The daemon must replace this session while
     /// retaining its credentials and durable history.
     SessionResyncRequired(String),
+    /// Confirmed store deletion, even when the visible history page is partial.
+    ChannelRemoved {
+        jid: String,
+    },
+    /// This account joined or left a group. Leaving preserves history.
+    GroupMembershipChanged {
+        jid: String,
+        joined: bool,
+    },
+    GroupChatRemoved {
+        jid: String,
+    },
 }
 
 /// One chat's resolved profile picture, inside [`UiEvent::AvatarsResolved`].

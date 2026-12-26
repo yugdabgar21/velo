@@ -173,7 +173,7 @@ pub fn format_time_local(timestamp: &DateTime<Utc>) -> String {
 /// the call card off the left edge of the window with its drag handle. Sixty
 /// four is far past any name anybody chooses and short enough that the
 /// layout still owns the row.
-const MAX_NAME_CHARS: usize = 64;
+pub(crate) const MAX_NAME_CHARS: usize = 64;
 
 /// A name at a length a layout can hold.
 ///
@@ -214,7 +214,11 @@ pub fn format_size(bytes: u64) -> String {
         reason = "a figure printed to one decimal place; the exact byte count is not the point"
     )]
     let mib = bytes as f64 / (1024.0 * 1024.0);
-    format!("{mib:.1} MiB")
+    if mib >= 1024.0 {
+        format!("{:.2} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.1} MiB")
+    }
 }
 
 /// Whether `haystack` contains `needle`, ignoring case, without allocating.
@@ -233,6 +237,12 @@ pub fn format_size(bytes: u64) -> String {
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle = needle.as_bytes();
+        return haystack.as_bytes().windows(needle.len()).any(|window| {
+            window[0].to_ascii_lowercase() == needle[0] && window.eq_ignore_ascii_case(needle)
+        });
     }
     haystack.char_indices().any(|(at, _)| {
         let mut want = needle.chars();

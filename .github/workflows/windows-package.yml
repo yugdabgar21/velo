@@ -1,0 +1,159 @@
+name: Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      reuse_161:
+        description: Repackage the verified 1.6.1 Windows binaries with updated Setup only
+        type: boolean
+        default: false
+  push:
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.0"
+      - name: Install protoc (Windows)
+        shell: pwsh
+        run: |
+          $version = "36.2"
+          $zip = Join-Path $env:RUNNER_TEMP "protoc-$version-win64.zip"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip" -OutFile $zip
+          # Match the SHA-256 digest published for the pinned release asset.
+          $expectedHash = "f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3"
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw "SHA-256 mismatch for protoc $version"
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "protoc"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $bin = Join-Path $dir "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          & (Join-Path $bin "protoc.exe") --version
+
+      - name: Rebuild only Setup from the published 1.6.1 payload
+        if: inputs.reuse_161
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (!(Select-String -Path Cargo.toml -Pattern '^version = "1[.]6[.]1"$' -Quiet)) { throw 'Expected version 1.6.1' }
+          $zip = "dist/Velo-1.6.1-x64-portable.zip"
+          $setup = "dist/Velo-Setup-1.6.1-x64.exe"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Invoke-WebRequest https://github.com/Ruchin-Audichya/velo/releases/download/v1.6.1/Velo-1.6.1-x64-portable.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'cab90740e16c08f36d3e069a2d9ba4cbd9db35078c802e0733c41d06c9e1ab04') { throw "Unexpected 1.6.1 archive" }
+          Expand-Archive -LiteralPath $zip -DestinationPath target/velo-payload
+          $env:VELO_PAYLOAD_DIR = (Resolve-Path target/velo-payload).Path
+          cargo build --release --locked -p velo-setup
+          if ($LASTEXITCODE) { throw 'Building Setup failed' }
+          Copy-Item target/release/velo-setup.exe $setup
+          $sums = foreach ($file in $setup,$zip) {
+            "$((Get-FileHash $file).Hash.ToLowerInvariant())  $(Split-Path $file -Leaf)"
+          }
+          $sums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+
+      - name: Build installer and portable archive
+        if: ${{ !inputs.reuse_161 }}
+        shell: pwsh
+        run: ./packaging/windows/build-release.ps1
+
+      # The runner has the Visual C++ runtime installed, so starting the
+      # programs here cannot show that a PC without it would refuse to.
+      - name: The programs do not need the Visual C++ runtime
+        if: ${{ !inputs.reuse_161 }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -Last 1
+          if (!$dumpbin) { throw 'dumpbin was not found' }
+          $files = @(Get-Item target/velo-payload/*.exe) + @(Get-Item dist/Velo-Setup-*-x64.exe)
+          foreach ($file in $files) {
+            $imports = & $dumpbin /nologo /dependents $file.FullName
+            if ($LASTEXITCODE) { throw "Could not read $($file.Name)" }
+            $dlls = @($imports | Where-Object { $_ -match '^\s+\S+[.]dll$' } | ForEach-Object { $_.Trim() })
+            if (!$dlls) { throw "No imports listed for $($file.Name)" }
+            Write-Host "$($file.Name): $($dlls -join ', ')"
+            $missing = $dlls -match '^(vcruntime|msvcp|vcomp|concrt)\d'
+            if ($missing) { throw "$($file.Name) needs $($missing -join ', ')" }
+          }
+
+      # A separate process named velo.exe reproduces the parent/child
+      # relationship of a running client with an unresponsive shutdown pipe.
+      - name: Prepare a running client for the in-app upgrade test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -OutputAssembly "$env:RUNNER_TEMP/velo.exe" -OutputType ConsoleApplication -TypeDefinition @'
+          using System.Diagnostics;
+          using System.IO;
+          public class UpdateParent {
+            public static void Main(string[] args) {
+              var info = new ProcessStartInfo(args[0], "--quiet");
+              info.UseShellExecute = false;
+              info.CreateNoWindow = true;
+              using (var setup = Process.Start(info)) {
+                File.WriteAllText(args[1], setup.Id.ToString());
+                setup.WaitForExit();
+              }
+            }
+          }
+          '@
+
+      - name: Upgrade from 1.6.1 on the disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $old = "$env:RUNNER_TEMP/Velo-Setup-1.6.1-x64.exe"
+          Invoke-WebRequest https://github.com/Ruchin-Audichya/velo/releases/download/v1.6.1/Velo-Setup-1.6.1-x64.exe -OutFile $old
+          if ((Get-FileHash $old).Hash -ne 'f161803c0e70e487b464f61196d70a323c74ed98d82f8342cb859393d3bdf5e8') { throw 'Unexpected previous installer' }
+          $installed = "$env:LOCALAPPDATA/Programs/Velo"
+          $probe = "$env:LOCALAPPDATA/velo/upgrade-probe.txt"
+          $previous = Start-Process -FilePath $old -ArgumentList '--quiet' -WindowStyle Hidden -Wait -PassThru
+          if ($previous.ExitCode -ne 0 -or !(Test-Path "$installed/velo.exe")) { throw 'Baseline installation failed' }
+          if ((Get-Item "$installed/velo.exe").VersionInfo.FileVersion -ne '1.6.1') { throw 'Wrong baseline version' }
+          $daemon = Start-Process -FilePath "$installed/velod.exe" -ArgumentList "--headless" -WindowStyle Hidden -PassThru
+          Start-Sleep -Seconds 2
+          if ($daemon.HasExited) { throw '1.6.1 daemon failed to start' }
+          New-Item -ItemType Directory -Force (Split-Path $probe) | Out-Null
+          Set-Content $probe 'synthetic marker'
+          $setup = (Get-Item dist/Velo-Setup-*-x64.exe).FullName
+          $pidFile = "$env:RUNNER_TEMP/upgrade.pid"
+          $arguments = '"{0}" "{1}"' -f $setup,$pidFile
+          $parent = Start-Process -FilePath "$env:RUNNER_TEMP/velo.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          for ($i=0; $i -lt 200 -and !(Test-Path -LiteralPath $pidFile); $i++) { Start-Sleep -Milliseconds 50 }
+          $upgrade = Get-Process -Id ([int](Get-Content -LiteralPath $pidFile -Raw))
+          $null = $upgrade.Handle
+          if ($upgrade.Path -ne $setup) { throw 'Unexpected installer process' }
+          if (!$parent.WaitForExit(60000)) { throw 'Setup did not close the client' }
+          if (!$upgrade.WaitForExit(120000) -or $upgrade.ExitCode -ne 0) { throw 'Setup did not survive closing the client' }
+          if (!$daemon.WaitForExit(10000)) { throw 'Old daemon is still running' }
+          $version = (Get-Item "target/velo-payload/velo.exe").VersionInfo.FileVersion
+          foreach ($binary in 'velo.exe','velod.exe') {
+            if ((Get-Item "$installed/$binary").VersionInfo.FileVersion -ne $version) { throw "Wrong version of $binary" }
+          }
+          Write-Host "Verified 1.6.1 to $version with running daemon and installer child"
+          if ((Get-Content $probe) -ne 'synthetic marker') { throw 'Upgrade lost the marker' }
+          Expand-Archive -LiteralPath (Get-Item dist/*portable.zip).FullName -DestinationPath "$env:RUNNER_TEMP/portable"
+          foreach ($name in 'velo.exe','velod.exe','velo-cli.exe') {
+            $expected = (Get-FileHash "target/velo-payload/$name").Hash
+            foreach ($folder in $installed,"$env:RUNNER_TEMP/portable") {
+              if ((Get-FileHash "$folder/$name").Hash -ne $expected) { throw "Payload mismatch for $name" }
+            }
+          }
+          & "$installed/velo-cli.exe" --help
+          if ($LASTEXITCODE) { throw 'CLI smoke test failed' }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: velo-windows
+          path: dist/*
+          if-no-files-found: error

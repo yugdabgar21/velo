@@ -3,6 +3,12 @@
 //! This component is designed for performance: when the user types,
 //! only this component re-renders, NOT the parent app.
 
+mod dictation;
+mod mentions;
+
+pub(crate) use dictation::{language_choices, megabytes, save_language, voice};
+
+use crate::theme::liquid_glass::{self, Surface};
 use std::time::Duration;
 
 use wacore::time::Instant;
@@ -17,7 +23,7 @@ use gpui_component::{
     input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState},
 };
 
-use crate::components::{ProductIcon, parts};
+use crate::components::{ProductIcon, command_button::CommandButton, parts};
 use crate::platform::picker::AttachmentCategory;
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use gpui::AnimationExt as _;
@@ -26,7 +32,7 @@ use gpui::AnimationExt as _;
 #[derive(Clone, Debug)]
 pub enum InputAreaEvent {
     /// User wants to send the current message
-    SendMessage(String),
+    SendMessage(String, velo_core::OutgoingMentions, String),
     /// User picked an attachment category from the composer menu.
     ///
     /// Which conversation is the app's to know, and the files are chosen
@@ -188,6 +194,7 @@ pub struct InputAreaView {
     attach_menu_focus: gpui::FocusHandle,
     /// Quick replies matching the `/word` being typed.
     quick_matches: Vec<(String, String)>,
+    mentions: mentions::Picker,
     emoji_search: Entity<InputState>,
     picker_tab: PickerTab,
     recent_media: Vec<PickerMedia>,
@@ -201,8 +208,8 @@ pub struct InputAreaView {
     edit_pending: bool,
     /// When the current recording started, for the elapsed counter.
     recording_started_at: Option<Instant>,
-    /// Most recent input level, 0..=1, for the live meter.
-    level: f32,
+    /// Last 3.2 seconds of measured microphone levels at 10 Hz.
+    levels: [f32; 32],
     /// The message being replied to, if any.
     reply: Option<ReplyDraft>,
     /// The slot height the layout allotted. `None` before the first layout
@@ -222,12 +229,16 @@ pub struct InputAreaView {
     /// configured and closed, real work, on every render of the composer,
     /// for a value that cannot change while the tab is open.
     can_record: bool,
+    /// Voice-effect chips stay behind this control until asked for.
+    voice_fx_open: bool,
+    dictation: dictation::Dictation,
 }
 
 impl EventEmitter<InputAreaEvent> for InputAreaView {}
 
 impl InputAreaView {
     pub fn init_bindings(cx: &mut App) {
+        mentions::init_bindings(cx);
         // Only this textarea treats Control+Enter as a newline. Other fields
         // retain the component library's secondary-confirm shortcut.
         cx.bind_keys([gpui::KeyBinding::new(
@@ -256,7 +267,8 @@ impl InputAreaView {
         cx.subscribe_in(&input, window, Self::handle_input_event)
             .detach();
 
-        let emoji_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji…"));
+        let emoji_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(super::emoji_grid::placeholder()));
         cx.subscribe(&emoji_search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         Self {
@@ -266,6 +278,7 @@ impl InputAreaView {
             attach_focus: cx.focus_handle().tab_stop(true),
             attach_menu_focus: cx.focus_handle(),
             quick_matches: Vec::new(),
+            mentions: Default::default(),
             emoji_search,
             picker_tab: PickerTab::default(),
             recent_media: Vec::new(),
@@ -276,7 +289,7 @@ impl InputAreaView {
             editing: false,
             edit_pending: false,
             recording_started_at: None,
-            level: 0.0,
+            levels: [0.; 32],
             reply: None,
             height: None,
             touch_target: None,
@@ -288,6 +301,8 @@ impl InputAreaView {
             // to send what it encodes: a daemon over the bridge, the tab
             // holding the account, or the page's own session.
             can_record: velo_audio::can_record(),
+            voice_fx_open: false,
+            dictation: Default::default(),
         }
     }
 
@@ -301,13 +316,19 @@ impl InputAreaView {
     ) {
         match event {
             InputEvent::PressEnter { shift: false, .. } => {
-                self.submit_input(window, cx);
+                if self.mentions.visible() {
+                    self.accept_mention(window, cx);
+                } else {
+                    self.submit_input(window, cx);
+                }
             }
             InputEvent::Change => {
                 // Handle typing indicator - minimal work, no notify
                 self.on_keystroke(cx);
                 self.follow_quick_replies(window, cx);
+                self.refresh_mentions(cx);
             }
+            InputEvent::Blur => self.dismiss_mentions(cx),
             _ => {}
         }
     }
@@ -355,6 +376,12 @@ impl InputAreaView {
             self.quick_matches = matches;
             cx.notify();
         }
+    }
+
+    /// Open the `@` picker on a synthetic `@`, for the isolated review window.
+    #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+    pub(crate) fn review_open_mentions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.swap_text("@", window, cx);
     }
 
     /// Put a quick reply's text in the field.
@@ -451,17 +478,37 @@ impl InputAreaView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let old = self.input.read(cx).text().to_string();
+        self.swap_content(new_text.into(), window, cx)
+            .text()
+            .to_string()
+    }
+
+    pub fn swap_content(
+        &mut self,
+        content: gpui_component::input::InputContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::input::InputContent {
+        // Before the draft is read: what was dictated goes with its chat.
+        self.end_dictation(window, cx);
+        self.dismiss_mentions(cx);
+        let old = self.input.read(cx).content();
         self.input.update(cx, |state, cx| {
-            state.set_value(new_text, window, cx);
+            // Multi-line `set_value` parks the caret at the start. A restored
+            // draft is continued from its end, including an unfinished `@`.
+            let end = position_at(content.text(), content.text().len());
+            state.set_value(content, window, cx);
+            state.set_cursor_position(end, window, cx);
         });
+        self.voice_fx_open = false;
+        self.refresh_mentions(cx);
         old
     }
 
     /// Read, trim-check, clear and emit the composed message (Enter and the
     /// send button share this path).
     fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_pending {
+        if self.edit_pending || self.dictating() {
             return;
         }
         let mut text = self.input.read(cx).text().to_string();
@@ -474,16 +521,25 @@ impl InputAreaView {
         {
             text = expansion.to_string();
         }
+        let display = text.clone();
+        let mentions = if self.editing {
+            Default::default()
+        } else {
+            self.encode_mentions(&mut text, cx)
+        };
+        self.dismiss_mentions(cx);
         self.quick_matches.clear();
         self.input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
         self.stop_typing_internal(cx);
-        cx.emit(InputAreaEvent::SendMessage(text));
+        cx.emit(InputAreaEvent::SendMessage(text, mentions, display));
     }
 
     /// Empty the field, once what was in it has been handed elsewhere.
     pub fn clear_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_dictation(window, cx);
+        self.dismiss_mentions(cx);
         self.input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.stop_typing_internal(cx);
@@ -502,7 +558,7 @@ impl InputAreaView {
     /// Abandon the recording without sending it.
     fn cancel_recording(&mut self, cx: &mut Context<Self>) {
         self.recording_started_at = None;
-        self.level = 0.0;
+        self.levels.fill(0.);
         cx.emit(InputAreaEvent::CancelRecording);
     }
 
@@ -527,14 +583,15 @@ impl InputAreaView {
         self.is_recording = is_recording;
         self.recording_started_at = is_recording.then(Instant::now);
         if !is_recording {
-            self.level = 0.0;
+            self.levels.fill(0.);
         }
         cx.notify();
     }
 
     /// The live input level, 0..=1.
     pub fn set_level(&mut self, level: f32, cx: &mut Context<Self>) {
-        self.level = level.clamp(0.0, 1.0);
+        self.levels.rotate_left(1);
+        self.levels[31] = level.clamp(0., 1.);
         cx.notify();
     }
 
@@ -570,8 +627,13 @@ impl Render for InputAreaView {
         let language = crate::i18n::Language::current();
         if self.language != language {
             self.language = language;
+            let placeholder = if self.dictating() {
+                crate::tr!(VoiceTypingListening)
+            } else {
+                crate::tr!(TypeAMessage)
+            };
             self.input.update(cx, |input, cx| {
-                input.set_placeholder(crate::tr!(TypeAMessage), window, cx)
+                input.set_placeholder(placeholder, window, cx)
             });
         }
         let is_recording = self.is_recording;
@@ -583,6 +645,29 @@ impl Render for InputAreaView {
         let height = self.height.unwrap_or_else(|| metrics.composer_height());
         let control = self.touch_target.unwrap_or_else(|| metrics.icon_button());
 
+        if is_recording {
+            return div()
+                .min_h(height)
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .py(metrics.space_sm())
+                .px(metrics.space_md())
+                .occlude()
+                .rounded(metrics.composer_radius())
+                .bg(cx.theme().popover)
+                .when(!liquid_glass::active(cx), |el| el.shadow_md())
+                .when(liquid_glass::active(cx), |el| {
+                    liquid_glass::glass_panel(
+                        liquid_glass::composer_glints(el, cx),
+                        Surface::Composer,
+                        cx,
+                    )
+                })
+                .child(self.render_recording(control, metrics, cx))
+                .into_any_element();
+        }
         div()
             // A floor, not a ceiling: the layout's slot is what an empty
             // composer occupies, and the field grows the strip from there.
@@ -592,10 +677,18 @@ impl Render for InputAreaView {
             .flex_col()
             .justify_center()
             .py(metrics.space_sm())
-            .px(metrics.space_xl())
-            .bg(cx.theme().background)
-            .border_t_1()
-            .border_color(cx.theme().border)
+            .px(metrics.space_md())
+            .occlude()
+            .rounded(metrics.composer_radius())
+            .bg(cx.theme().popover)
+            .when(!liquid_glass::active(cx), |el| el.shadow_md())
+            .when(liquid_glass::active(cx), |el| {
+                liquid_glass::glass_panel(
+                    liquid_glass::composer_glints(el, cx),
+                    Surface::Composer,
+                    cx,
+                )
+            })
             .children(self.editing.then(|| {
                 let entity = entity.clone();
                 div()
@@ -626,6 +719,9 @@ impl Render for InputAreaView {
             .children(
                 (self.emoji_open && !is_recording).then(|| self.render_emoji_picker(metrics, cx)),
             )
+            .when(self.mentions.visible() && !self.editing, |el| {
+                self.with_mention_picker(el, metrics, cx)
+            })
             .when(!self.quick_matches.is_empty() && !is_recording, |el| {
                 let hover = cx.theme().secondary;
                 let muted = cx.theme().muted_foreground;
@@ -679,13 +775,9 @@ impl Render for InputAreaView {
                     ),
                 )
             })
-            .child(if is_recording {
-                self.render_recording(control, metrics, cx)
-                    .into_any_element()
-            } else {
-                self.render_composer(control, metrics, cx)
-                    .into_any_element()
-            })
+            .children(self.render_dictation(metrics, cx))
+            .child(self.render_composer(control, metrics, cx))
+            .into_any_element()
     }
 }
 
@@ -725,7 +817,12 @@ impl InputAreaView {
                     el.text_color(cx.theme().muted_foreground)
                         .hover(|style| style.bg(cx.theme().secondary))
                 })
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.picker_tab != which {
+                        view.emoji_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        window.focus(&view.emoji_search.read(cx).focus_handle(cx), cx);
+                    }
                     view.picker_tab = which;
                     cx.notify();
                 }))
@@ -734,9 +831,13 @@ impl InputAreaView {
         let tabs = div()
             .flex()
             .gap(metrics.space_sm())
-            .child(tab_button(PickerTab::Emoji, "Emoji", cx))
-            .child(tab_button(PickerTab::Stickers, "Stickers", cx))
-            .child(tab_button(PickerTab::Gifs, "GIFs", cx));
+            .child(tab_button(PickerTab::Emoji, crate::tr!(PickerEmoji), cx))
+            .child(tab_button(
+                PickerTab::Stickers,
+                crate::tr!(PickerStickers),
+                cx,
+            ))
+            .child(tab_button(PickerTab::Gifs, crate::tr!(PickerGifs), cx));
         let page = match tab {
             PickerTab::Emoji => self.render_emoji_page(metrics, cx).into_any_element(),
             PickerTab::Stickers | PickerTab::Gifs => self
@@ -963,7 +1064,7 @@ impl InputAreaView {
                         .child(if stickers {
                             "Nothing here yet. Stickers you send or receive show up under From chats, and Attach → Sticker from image makes your own."
                         } else {
-                            "GIFs you send or receive show up here. To send one, use Attach → GIF or looping video."
+                            crate::tr!(GifPickerEmpty)
                         }),
                 )
             })
@@ -974,85 +1075,33 @@ impl InputAreaView {
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        #[derive(serde::Deserialize)]
-        struct Emoji {
-            emoji: String,
-            name: String,
-        }
-        static EMOJI: std::sync::OnceLock<Vec<Emoji>> = std::sync::OnceLock::new();
-        let entries = EMOJI.get_or_init(|| {
-            serde_json::from_str(include_str!("../../assets/emoji.json"))
-                .expect("bundled Unicode emoji data")
-        });
-        let query = self.emoji_search.read(cx).value().to_lowercase();
-        let matches: Vec<_> = entries
-            .iter()
-            .filter(|item| {
-                query.is_empty()
-                    || item.name.to_lowercase().contains(&query)
-                    || item.emoji.contains(&query)
-            })
-            .take(240)
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space_sm())
-            .pb(metrics.space_md())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space_sm())
-                    .child(div().flex_1().child(Input::new(&self.emoji_search)))
-                    .child(
-                        Button::new("emoji-close")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.emoji_open = false;
-                                window.focus(&view.focus_handle(cx), cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("emoji-grid")
-                    .h(metrics.touch_target() * 5.0)
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_wrap()
-                    .gap(metrics.space_xs())
-                    .children(matches.into_iter().enumerate().map(|(index, item)| {
-                        let emoji = item.emoji.clone();
-                        // Large enough to tell apart at a glance, as on a
-                        // phone: at label size the faces were a blur.
-                        Button::new(("emoji-pick", index))
-                            .child(
-                                div()
-                                    .text_size(metrics.touch_target() * 0.62)
-                                    .line_height(metrics.touch_target())
-                                    .child(item.emoji.clone()),
-                            )
-                            .tooltip(item.name.clone())
-                            .ghost()
-                            .size(metrics.touch_target() * 1.3)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.input.update(cx, |state, cx| {
-                                    state.replace_text_in_range(None, &emoji, window, cx)
-                                });
-                                window.focus(&view.focus_handle(cx), cx);
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(metrics.text_small())
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Search to find more emoji, including skin tones and flags."),
-            )
+        let entity = cx.entity();
+        let query = self.emoji_search.read(cx).value();
+        let dismiss = entity.clone();
+        div().pb(metrics.space_md()).child(super::emoji_grid::grid(
+            "composer-grid",
+            &query,
+            self.emoji_search.clone(),
+            metrics,
+            cx,
+            move |emoji, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.input.update(cx, |state, cx| {
+                        state.replace_text_in_range(None, emoji, window, cx)
+                    });
+                    super::emoji_grid::record(emoji);
+                    window.focus(&view.focus_handle(cx), cx);
+                    cx.notify();
+                });
+            },
+            move |window, cx| {
+                dismiss.update(cx, |view, cx| {
+                    view.emoji_open = false;
+                    window.focus(&view.focus_handle(cx), cx);
+                    cx.notify();
+                })
+            },
+        ))
     }
 
     /// The ordinary state: attach, field, emoji, and either record or send.
@@ -1077,15 +1126,25 @@ impl InputAreaView {
             .chars()
             .any(|c| !c.is_whitespace());
 
-        div()
-            .key_context("MessageComposer")
-            .on_action(|action: &Enter, _, cx| {
+        let dictating = self.dictating();
+
+        let row = div()
+            .key_context(if self.mentions.visible() {
+                "MessageComposer MentionPicker"
+            } else {
+                "MessageComposer"
+            })
+            .on_action(cx.listener(|view, action: &Enter, _, cx| {
+                // A read-only field leaves its keys to whoever is around it.
+                view.finish_dictation(cx);
                 if !action.shift {
                     // The textarea propagates submission. Consume it here so
                     // GPUI cannot also insert the key's newline as text input.
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
-            })
+            }))
             .flex()
             .items_center()
             .gap(metrics.space_md())
@@ -1094,15 +1153,15 @@ impl InputAreaView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    // A soft pill with no outline, the way the desktop
-                    // messengers draw their composer: the caret says where
-                    // focus is; a coloured ring around the whole field
-                    // shouted it on every keystroke.
-                    .rounded(metrics.radius_xl())
-                    .bg(cx.theme().secondary)
-                    .px(metrics.space_md())
+                    .rounded(metrics.composer_radius() - metrics.space_sm())
+                    .px(metrics.space_lg())
                     .child(
                         Textarea::new(&self.input)
+                            .token(|token, _, cx| {
+                                div()
+                                    .text_color(cx.theme().primary)
+                                    .child(token.token().label().clone())
+                            })
                             .on_paste(move |item, _, cx| {
                                 // GPUI's text fallback concatenates ExternalPaths. Consume
                                 // the same snapshot that we pass to the attachment reader.
@@ -1122,92 +1181,142 @@ impl InputAreaView {
                                 }
                                 true
                             })
-                            .readonly(self.edit_pending)
+                            .readonly(self.edit_pending || self.dictating())
+                            .appearance(false)
                             .bordered(false)
                             .w_full(),
-                    ),
+                    )
+                    .map(|field| {
+                        let base = cx.theme().secondary;
+                        let tint = cx.theme().primary;
+                        let opacity = if liquid_glass::active(cx) { 0.38 } else { 1. };
+                        if cx.reduce_motion() {
+                            return field.bg(base.opacity(opacity)).into_any_element();
+                        }
+                        crate::motion::transition(
+                            field,
+                            "compose-ink",
+                            has_text,
+                            move |field, value| {
+                                field.bg(base
+                                    .blend(tint.opacity(value.clamp(0., 1.) * 0.07))
+                                    .opacity(opacity))
+                            },
+                        )
+                    }),
+            );
+        if dictating {
+            return row.child(self.render_dictation_controls(control, metrics, cx));
+        }
+        row.child(
+            parts::icon_button(
+                "emoji",
+                Icon::new(ProductIcon::Smile),
+                crate::tr!(EmojiGifsStickers),
+                control,
             )
-            .child(
-                parts::icon_button(
-                    "emoji",
-                    Icon::new(ProductIcon::Smile),
-                    "Emoji, GIFs and stickers",
-                    control,
-                )
-                .disabled(self.edit_pending)
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.emoji_open = !view.emoji_open;
-                    if view.emoji_open {
-                        cx.emit(InputAreaEvent::PickerOpened);
+            .disabled(self.edit_pending)
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.emoji_open = !view.emoji_open;
+                if view.emoji_open {
+                    super::emoji_grid::reset_cursor();
+                    if view.picker_tab == PickerTab::Emoji {
+                        window.focus(&view.emoji_search.read(cx).focus_handle(cx), cx);
                     }
-                    cx.notify();
-                })),
-            )
-            // Record or send, never both: which one is available follows
-            // whether there is anything to send, the way every messaging
-            // client behaves.
-            .children((has_text && !self.editing).then(|| {
-                let schedule = entity.clone();
-                Button::new("schedule")
-                    .icon(ProductIcon::CalendarClock)
-                    .ghost()
-                    .tooltip("Schedule message")
-                    .w(control)
-                    .h(control)
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        schedule.update(cx, |view, cx| {
-                            let text = view.input.read(cx).text().to_string();
-                            if !text.trim().is_empty() {
-                                cx.emit(InputAreaEvent::ScheduleText(text));
-                            }
-                        });
+                    cx.emit(InputAreaEvent::PickerOpened);
+                }
+                cx.notify();
+            })),
+        )
+        .children(self.render_dictation_button(control, cx))
+        // Record or send, never both: which one is available follows
+        // whether there is anything to send, the way every messaging
+        // client behaves.
+        .children((has_text && !self.editing).then(|| {
+            let schedule = entity.clone();
+            Button::new("schedule")
+                .rounded_full()
+                .accessibility_label(crate::tr!(ScheduleMessage))
+                .icon(ProductIcon::CalendarClock)
+                .ghost()
+                .tooltip(crate::tr!(ScheduleMessage))
+                .w(control)
+                .h(control)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    schedule.update(cx, |view, cx| {
+                        let text = view.input.read(cx).text().to_string();
+                        if !text.trim().is_empty() {
+                            cx.emit(InputAreaEvent::ScheduleText(text));
+                        }
+                    });
+                })
+                .map(|button| crate::motion::swap_in(button, "composer-schedule-in"))
+        }))
+        .child(if has_text || self.editing {
+            Button::new("send")
+                .accessibility_label(if self.editing {
+                    crate::tr!(SaveEdit)
+                } else {
+                    crate::tr!(Send)
+                })
+                .rounded_full()
+                .primary()
+                .tooltip(if self.editing {
+                    crate::tr!(SaveEdit)
+                } else {
+                    crate::tr!(Send)
+                })
+                .disabled(self.edit_pending || (self.editing && !has_text))
+                .w(control)
+                .h(control)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |view, cx| view.submit_input(window, cx));
+                })
+                .map(|button| CommandButton {
+                    id: "send-press",
+                    primary: true,
+                    button,
+                    icon: Icon::new(IconName::ArrowRight),
+                    frame: control,
+                    enabled: !self.edit_pending && (!self.editing || has_text),
+                })
+                .into_any_element()
+        } else {
+            // Drawn disabled where nothing can come of pressing it, with
+            // the reason in the tooltip. A control that looks live and
+            // does nothing is the worse answer: the browser has no Opus
+            // encoder, and that is knowable before the microphone is ever
+            // asked for.
+            let can_record = self.can_record;
+            Button::new("ptt")
+                .accessibility_label(crate::tr!(RecordAVoiceMessage))
+                .rounded_full()
+                .ghost()
+                .disabled(!can_record || self.editing)
+                .tooltip(if can_record {
+                    crate::tr!(RecordAVoiceMessage)
+                } else {
+                    crate::tr!(VoiceMessagesCannotBeRecordedInThisBrowser)
+                })
+                .w(control)
+                .h(control)
+                .when(can_record, |button| {
+                    button.cursor_pointer().on_click(move |_, _window, cx| {
+                        record_entity.update(cx, |view, cx| view.toggle_recording(cx));
                     })
-                    .map(|button| crate::motion::swap_in(button, "composer-schedule-in"))
-            }))
-            .child(if has_text || self.editing {
-                Button::new("send")
-                    .icon(IconName::ArrowRight)
-                    .primary()
-                    .tooltip(if self.editing {
-                        crate::tr!(SaveEdit)
-                    } else {
-                        crate::tr!(Send)
-                    })
-                    .disabled(self.edit_pending || (self.editing && !has_text))
-                    .w(control)
-                    .h(control)
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |view, cx| view.submit_input(window, cx));
-                    })
-                    .map(|button| crate::motion::swap_in(button, "composer-send-in"))
-                    .into_any_element()
-            } else {
-                // Drawn disabled where nothing can come of pressing it, with
-                // the reason in the tooltip. A control that looks live and
-                // does nothing is the worse answer: the browser has no Opus
-                // encoder, and that is knowable before the microphone is ever
-                // asked for.
-                let can_record = self.can_record;
-                Button::new("ptt")
-                    .icon(ProductIcon::Mic)
-                    .ghost()
-                    .disabled(!can_record || self.editing)
-                    .tooltip(if can_record {
-                        crate::tr!(HoldToRecordAVoiceMessage)
-                    } else {
-                        crate::tr!(VoiceMessagesCannotBeRecordedInThisBrowser)
-                    })
-                    .w(control)
-                    .h(control)
-                    .when(can_record, |button| {
-                        button.cursor_pointer().on_click(move |_, _window, cx| {
-                            record_entity.update(cx, |view, cx| view.toggle_recording(cx));
-                        })
-                    })
-                    .into_any_element()
-            })
+                })
+                .map(|button| CommandButton {
+                    id: "mic-press",
+                    primary: false,
+                    button,
+                    icon: Icon::new(ProductIcon::Mic),
+                    frame: control,
+                    enabled: can_record,
+                })
+                .into_any_element()
+        })
     }
 
     /// Recording: elapsed time, a live level, and the two ways out.
@@ -1240,10 +1349,14 @@ impl InputAreaView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let rows: [(ProductIcon, &'static str, gpui::Hsla, AttachChoice); 7] = [
+        let rows: [(ProductIcon, &'static str, gpui::Hsla, AttachChoice); 8] = [
             (
                 ProductIcon::AttachDocument,
-                crate::tr!(Document),
+                if cfg!(target_family = "wasm") {
+                    crate::tr!(Document)
+                } else {
+                    crate::tr!(DocumentApk)
+                },
                 theme.magenta,
                 AttachChoice::Files(AttachmentCategory::Document),
             ),
@@ -1252,6 +1365,12 @@ impl InputAreaView {
                 crate::tr!(PhotosAndVideos),
                 theme.blue,
                 AttachChoice::Files(AttachmentCategory::PhotosVideos),
+            ),
+            (
+                ProductIcon::Film,
+                crate::tr!(AttachGif),
+                theme.blue.blend(theme.magenta.opacity(0.45)),
+                AttachChoice::Files(AttachmentCategory::Gif),
             ),
             (
                 ProductIcon::AttachCamera,
@@ -1413,125 +1532,150 @@ impl InputAreaView {
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let entity = cx.entity().clone();
-        let cancel_entity = entity.clone();
-
+        use crate::components::voice_effects::VoiceEffect;
+        let chosen = crate::labs::current().voice_effect;
+        let entity = cx.entity();
+        let cancel = entity.clone();
+        let send = entity.clone();
+        let ink = cx.theme().foreground;
+        let fx_open = self.voice_fx_open;
         div()
             .flex()
-            .items_center()
-            .gap(metrics.space_lg())
-            .child(
-                parts::icon_button(
-                    "cancel-recording",
-                    Icon::new(ProductIcon::Trash),
-                    crate::tr!(DiscardRecording),
-                    control,
+            .flex_col()
+            .gap(metrics.space_sm())
+            .when(fx_open, |el| {
+                el.child(
+                    div().flex().flex_wrap().gap(metrics.space_xs()).children(
+                        VoiceEffect::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, effect)| {
+                                let active = effect == chosen;
+                                Button::new(("voice-effect", index))
+                                    .ghost()
+                                    .small()
+                                    .label(effect.label())
+                                    .accessibility_label(effect.label())
+                                    .toggled(active)
+                                    .rounded(metrics.radius_md())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if crate::labs::update(move |labs| {
+                                            labs.voice_effect = effect
+                                        })
+                                        .is_err()
+                                        {
+                                            log::warn!(
+                                                "Voice effect changed for this session only"
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
                 )
-                .cursor_pointer()
-                .on_click(move |_, _window, cx| {
-                    cancel_entity.update(cx, |view, cx| view.cancel_recording(cx));
-                }),
-            )
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(metrics.space_md())
                     .child(
-                        div()
-                            .size(metrics.space_md())
-                            .rounded_full()
-                            .bg(cx.theme().danger),
+                        parts::icon_button(
+                            "cancel-recording",
+                            Icon::new(ProductIcon::Trash),
+                            crate::tr!(DiscardRecording),
+                            control,
+                        )
+                        .text_color(cx.theme().danger)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |view, cx| view.cancel_recording(cx))
+                        }),
                     )
                     .child(
                         div()
-                            .font_features(crate::components::parts::tabular())
-                            .text_size(metrics.text_meta())
-                            .text_color(cx.theme().foreground)
-                            .child(self.recording_elapsed()),
-                    ),
-            )
-            .child(render_level(self.level, metrics, cx))
-            .child({
-                // The voice effect, chosen here and shown here: a note is
-                // never changed without it being on screen.
-                let chosen = crate::labs::current().voice_effect;
-                let primary = cx.theme().primary;
-                let border = cx.theme().border;
-                div()
-                    .id("voice-effects")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .gap(metrics.space_xs())
-                    .overflow_x_scroll()
-                    .children(
-                        crate::components::voice_effects::VoiceEffect::ALL
-                            .into_iter()
-                            .map(move |effect| {
-                                let on = effect == chosen;
-                                div()
-                                    .id(gpui::SharedString::from(format!(
-                                        "effect-{}",
-                                        effect.label()
-                                    )))
-                                    .flex_shrink_0()
-                                    .px(metrics.space_md())
-                                    .py(metrics.space_xxs())
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .text_size(metrics.text_small())
-                                    .border_1()
-                                    .border_color(if on { primary } else { border })
-                                    .when(on, |el| el.bg(primary.opacity(0.16)).text_color(primary))
-                                    .child(effect.label())
-                                    .on_click(move |_, _, cx| {
-                                        let _ = crate::labs::update(move |labs| {
-                                            labs.voice_effect = effect
-                                        });
-                                        cx.refresh_windows();
-                                    })
-                            }),
+                            .size(metrics.space_md())
+                            .rounded_full()
+                            .bg(cx.theme().danger)
+                            .flex_shrink_0(),
                     )
-            })
-            .child(
-                Button::new("send-recording")
-                    .icon(IconName::ArrowRight)
-                    .primary()
-                    .tooltip(crate::tr!(SendVoiceMessage))
-                    .w(control)
-                    .h(control)
-                    .cursor_pointer()
-                    .on_click(move |_, _window, cx| {
-                        entity.update(cx, |view, cx| view.toggle_recording(cx));
-                    }),
+                    .child(
+                        div()
+                            .font_features(parts::tabular())
+                            .text_color(ink)
+                            .flex_shrink_0()
+                            .child(self.recording_elapsed()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(render_level(self.levels, metrics, cx)),
+                    )
+                    .child(
+                        parts::icon_button(
+                            "voice-changer",
+                            Icon::new(ProductIcon::Mic),
+                            crate::tr!(VoiceChanger),
+                            control,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.voice_fx_open = !view.voice_fx_open;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        parts::icon_button(
+                            "send-recording",
+                            Icon::new(IconName::ArrowRight),
+                            crate::tr!(SendVoiceMessage),
+                            control,
+                        )
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            send.update(cx, |view, cx| view.toggle_recording(cx))
+                        }),
+                    ),
             )
     }
 }
 
-/// The live input level while recording.
-fn render_level(level: f32, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
-    const BARS: usize = 16;
+fn render_level(levels: [f32; 32], metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
     let full = metrics.waveform_height();
-    let level = level.clamp(0.0, 1.0);
-
+    let palette = cx.product().palette;
+    let colours = [palette.ring, palette.success, palette.primary];
     div()
-        .flex_1()
+        .w_full()
         .h(full)
         .flex()
         .items_center()
         .gap(metrics.waveform_bar_gap())
-        .children((0..BARS).map(move |ix| {
-            // A fixed envelope scaled by the live level, so the bars move with
-            // the voice without flickering randomly between frames.
-            let position = (ix as f32 + 0.5) / BARS as f32;
-            let envelope = 0.35 + 0.65 * (position * std::f32::consts::PI).sin();
+        .children(levels.into_iter().enumerate().map(move |(i, level)| {
             div()
-                .w(metrics.waveform_bar_width())
-                .h((full * envelope * level).max(metrics.bar_thin()))
+                .flex_1()
+                .min_w_0()
+                .h((full * level.sqrt()).max(metrics.bar_thin()))
                 .rounded_full()
-                .bg(cx.theme().primary)
+                .bg(cx.product().hsla(if i < 16 {
+                    colours[0].mix(colours[1], i as f32 / 16.)
+                } else {
+                    colours[1].mix(colours[2], (i - 16) as f32 / 15.)
+                }))
         }))
+}
+
+fn position_at(text: &str, byte_offset: usize) -> gpui_component::input::Position {
+    let clamped = byte_offset.min(text.len());
+    let before = if text.is_char_boundary(clamped) {
+        &text[..clamped]
+    } else {
+        text
+    };
+    let line = before.bytes().filter(|b| *b == b'\n').count();
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count();
+    gpui_component::input::Position::new(line as u32, column as u32)
 }
 
 /// The message being replied to, above the field, with a way to drop it.
@@ -1610,14 +1754,14 @@ mod tests {
     use super::{InputAreaEvent, InputAreaView, ReplyDraft};
     use crate::platform::picker::AttachmentCategory;
 
-    struct ComposerHarness {
+    pub(super) struct ComposerHarness {
         input: Entity<InputAreaView>,
     }
 
-    struct ComposerFixture {
-        cx: gpui::HeadlessAppContext,
-        window: gpui::WindowHandle<ComposerHarness>,
-        input: Entity<InputAreaView>,
+    pub(super) struct ComposerFixture {
+        pub(super) cx: gpui::HeadlessAppContext,
+        pub(super) window: gpui::WindowHandle<ComposerHarness>,
+        pub(super) input: Entity<InputAreaView>,
         paste_requests: Rc<RefCell<usize>>,
         _events: Subscription,
     }
@@ -1659,7 +1803,7 @@ mod tests {
         assert_eq!(draft.sender_label(Language::English), "Você");
     }
 
-    fn setup() -> ComposerFixture {
+    pub(super) fn setup() -> ComposerFixture {
         let mut cx = gpui::HeadlessAppContext::with_asset_source(
             Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
             Arc::new(crate::assets::Assets),
@@ -1758,6 +1902,83 @@ mod tests {
     }
 
     #[test]
+    fn enter_accepts_the_highlighted_mention_before_sending() {
+        let ComposerFixture {
+            mut cx,
+            window,
+            input,
+            ..
+        } = setup();
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let observed = sent.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&input, move |_, event: &InputAreaEvent, _| {
+                if let InputAreaEvent::SendMessage(_, _, display) = event {
+                    observed.borrow_mut().push(display.clone());
+                }
+            })
+        });
+        let roster = velo_core::GroupRoster {
+            jid: "123@g.us".into(),
+            members: vec![velo_core::GroupMember {
+                jid: "42@lid".into(),
+                name: Some("Heet".into()),
+                phone: None,
+                is_self: false,
+                is_admin: false,
+            }],
+            posting_known: true,
+            posting_blocked: None,
+            details: None,
+        };
+        for (keys, expected) in [
+            (vec!["enter"], "@all "),
+            (vec!["down", "enter"], "@Heet "),
+            (vec!["down", "up", "enter"], "@all "),
+        ] {
+            cx.update_window(*window, |_, window, cx| {
+                input.update(cx, |view, cx| {
+                    view.set_mention_group(Some(&roster.jid), Some(&roster), cx);
+                    view.input.update(cx, |field, cx| {
+                        field.set_value("@", window, cx);
+                        field.set_cursor_position(
+                            gpui_component::input::Position::new(0, 1),
+                            window,
+                            cx,
+                        );
+                    });
+                    view.refresh_mentions(cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            for key in keys {
+                cx.update_window(*window, |_, window, cx| {
+                    window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            assert!(sent.borrow().is_empty());
+            cx.update(|cx| {
+                let view = input.read(cx);
+                assert!(!view.mentions.visible());
+                let field = view.input.read(cx);
+                assert_eq!(field.text().to_string(), expected);
+                assert_eq!(field.cursor(), expected.len());
+                assert_eq!(field.tokens().len(), 1);
+            });
+            cx.update_window(*window, |_, window, cx| {
+                window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(&*sent.borrow(), &[expected]);
+            sent.borrow_mut().clear();
+        }
+    }
+
+    #[test]
     fn modified_enter_inserts_newlines_without_sending_and_plain_enter_sends_once() {
         let ComposerFixture {
             mut cx,
@@ -1769,7 +1990,7 @@ mod tests {
         let observed = sent.clone();
         let _subscription = cx.update(|cx| {
             cx.subscribe(&input, move |_, event: &InputAreaEvent, _| {
-                if let InputAreaEvent::SendMessage(text) = event {
+                if let InputAreaEvent::SendMessage(text, ..) = event {
                     observed.borrow_mut().push(text.clone());
                 }
             })
@@ -1822,7 +2043,7 @@ mod tests {
         let observed = sent.clone();
         let _subscription = cx.update(|cx| {
             cx.subscribe(&input, move |_, event: &InputAreaEvent, _| {
-                if let InputAreaEvent::SendMessage(text) = event {
+                if let InputAreaEvent::SendMessage(text, ..) = event {
                     observed.borrow_mut().push(text.clone());
                 }
             })
@@ -1926,6 +2147,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn emoji_grid_keyboard_inserts_a_mood_without_sending(test_cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        let VisualComposerFixture {
+            mut cx,
+            input,
+            _events,
+            ..
+        } = visual_setup(test_cx);
+        cx.update(|window, cx| {
+            input.update(cx, |view, cx| {
+                view.emoji_open = true;
+                view.emoji_search
+                    .update(cx, |field, cx| field.set_value("khush", window, cx));
+                window.focus(&view.emoji_search.read(cx).focus_handle(cx), cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        for key in ["down", "right", "enter"] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+        }
+        cx.read(|cx| assert_eq!(input.read(cx).input.read(cx).text(), "😊"));
+    }
+
+    #[gpui::test]
     fn attachment_menu_works_by_keyboard(test_cx: &mut gpui::TestAppContext) {
         let VisualComposerFixture {
             mut cx,
@@ -2003,5 +2250,62 @@ mod tests {
                 AttachmentCategory::PhotosVideos
             ]
         );
+
+        cx.simulate_click(attach.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let gif = cx
+            .debug_bounds("attach-2")
+            .expect("the card should list GIF after photos");
+        cx.simulate_click(gif.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            attachment_categories.borrow().as_slice(),
+            [
+                AttachmentCategory::Document,
+                AttachmentCategory::PhotosVideos,
+                AttachmentCategory::Gif
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn switching_the_draft_closes_the_picker_and_keeps_the_mention(
+        test_cx: &mut gpui::TestAppContext,
+    ) {
+        let VisualComposerFixture {
+            mut cx,
+            input,
+            _events,
+            ..
+        } = visual_setup(test_cx);
+        let roster = velo_core::GroupRoster {
+            jid: "123@g.us".into(),
+            members: vec![velo_core::GroupMember {
+                jid: "559900000002@s.whatsapp.net".into(),
+                name: Some("Ana Silva".into()),
+                phone: None,
+                is_admin: false,
+                is_self: false,
+            }],
+            posting_known: true,
+            posting_blocked: None,
+            details: None,
+        };
+        cx.update(|window, cx| {
+            input.update(cx, |view, cx| {
+                view.set_mention_group(Some(&roster.jid), Some(&roster), cx);
+                view.swap_text("hi @Ana Si", window, cx);
+                assert!(view.mentions.visible(), "a surname is still the same name");
+                view.accept_mention(window, cx);
+                assert!(!view.mentions.visible());
+                let draft = view.swap_content("hello".into(), window, cx);
+                assert_eq!(draft.text(), "hi @Ana Silva ");
+                view.swap_content(draft, window, cx);
+                let mut text = "hi @Ana Silva ".to_owned();
+                let mentions = view.encode_mentions(&mut text, cx);
+                assert_eq!(text, "hi @559900000002 ");
+                assert_eq!(mentions.members, ["559900000002@s.whatsapp.net"]);
+            });
+        });
     }
 }

@@ -464,6 +464,74 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn directory_escape_and_chat_switch_never_leave_a_hidden_member_search(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut visual, app) = connected_app_fixture(cx);
+        let jid = "review@g.us";
+        visual.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut group = Chat::new(jid.into());
+                group.is_group = true;
+                group.name = "Review".into();
+                app.chats.push(Arc::new(group));
+                app.invalidate_chat_cache();
+                app.group_rosters.insert(
+                    jid.into(),
+                    velo_core::GroupRoster {
+                        jid: jid.into(),
+                        members: vec![velo_core::GroupMember {
+                            jid: "sample@example.invalid".into(),
+                            name: Some("Sample".into()),
+                            phone: None,
+                            is_self: false,
+                            is_admin: true,
+                        }],
+                        posting_blocked: None,
+                        details: Some(Box::new(velo_core::GroupSummary {
+                            description: Some("Review group".into()),
+                            announce_only: true,
+                            locked: false,
+                            protected_members: Vec::new(),
+                        })),
+                        posting_known: true,
+                    },
+                );
+                app.select_chat(jid.into(), ChatOpen::ToCompose, window, cx);
+                app.toggle_contact_info(cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            app.update(cx, |app, cx| app.show_members(window, cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            app.update(cx, |app, cx| {
+                assert!(app.member_search.is_some());
+                app.close_overlay(window, cx);
+                assert!(app.member_search.is_none());
+                assert!(app.contact_info_open);
+                app.close_overlay(window, cx);
+                assert!(!app.contact_info_open);
+                assert_eq!(app.selected_chat_jid().as_deref(), Some(jid));
+                app.toggle_contact_info(cx);
+                app.show_members(window, cx);
+                app.select_chat(
+                    "peer@example.invalid".into(),
+                    ChatOpen::ToCompose,
+                    window,
+                    cx,
+                );
+                assert!(app.member_search.is_none());
+                assert!(!app.contact_info_open);
+            });
+        });
+    }
+
     /// The details pane is drawn inside the conversation, so Escape closes it
     /// before it reaches the conversation itself. A press on it that appeared
     /// to do nothing is what made it look like the pane needed two.
@@ -534,7 +602,9 @@ pub(super) mod tests {
                     app.close_overlay(window, cx);
                     assert_eq!(app.selected_chat_jid(), None);
                     assert_eq!(
-                        app.drafts.get("peer@example.invalid").map(String::as_str),
+                        app.drafts
+                            .get("peer@example.invalid")
+                            .map(|draft| draft.text().as_str()),
                         Some("half written")
                     );
                 });
@@ -595,8 +665,8 @@ pub(super) mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
     fn localized_settings_controls_stay_inside_the_viewport(cx: &mut gpui::TestAppContext) {
-        // Locale is process-wide. Exercise both languages in a child so the
-        // suite's other tests keep their own default-language assumptions.
+        // Exercise each locale in a child without sharing the theme file
+        // with concurrent test processes or the user's installed app.
         const CHILD: &str = "OXIDE_SETTINGS_LAYOUT_CHILD";
         if std::env::var(CHILD).as_deref() != Ok("1") {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -607,6 +677,9 @@ pub(super) mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
+                .env_remove("LOCALAPPDATA")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("HOME")
                 .output()
                 .unwrap();
             assert!(
@@ -632,8 +705,13 @@ pub(super) mod tests {
                     app.update(cx, |app, cx| {
                         app.close_settings(cx);
                         app.open_settings(window, cx);
-                        // Show Revert as well as Reload and Save.
-                        app.set_theme_preset(crate::theme::Preset::TokyoNightStorm, window, cx);
+                        // Show Revert with an unsaved edit. Selecting a preset
+                        // saves immediately and would also change the locale on disk.
+                        app.toggle_theme_favourite(
+                            crate::theme::Preset::TokyoNightStorm,
+                            window,
+                            cx,
+                        );
                     });
                 });
                 visual.run_until_parked();
@@ -659,6 +737,93 @@ pub(super) mod tests {
             }
         }
         crate::i18n::Language::English.activate();
+    }
+
+    #[gpui::test]
+    fn glass_wallpaper_tracks_the_whole_window_across_resizes(cx: &mut gpui::TestAppContext) {
+        use crate::theme::{Preset, ThemeSettings, wallpaper::Wallpaper};
+        let (mut visual, _app) = connected_app_fixture(cx);
+        for (preset, wallpaper, opaque) in [
+            (Preset::ClearDark, Wallpaper::AuroraVeil, false),
+            (Preset::LiquidGlassLight, Wallpaper::Mist, false),
+            (Preset::ClearLight, Wallpaper::Plain, false),
+            (Preset::LiquidGlassDark, Wallpaper::OceanGlass, true),
+        ] {
+            visual.update(|_, cx| {
+                crate::theme::install(
+                    ThemeSettings {
+                        preset,
+                        palette: preset.palette(),
+                        wallpaper,
+                        reduce_transparency: opaque,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            for (w, h) in [(1200., 720.), (420., 840.)] {
+                visual.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+                let (viewport, active) = visual.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    (
+                        window.viewport_size(),
+                        crate::theme::liquid_glass::active(cx),
+                    )
+                });
+                let scene = visual.debug_bounds("window-wallpaper");
+                if opaque || wallpaper == Wallpaper::Plain {
+                    assert!(!active);
+                }
+                if active {
+                    let bounds = scene.expect("the root owns the wallpaper");
+                    assert_eq!(bounds.origin, gpui::Point::default());
+                    assert_eq!(bounds.size, viewport);
+                } else {
+                    assert!(scene.is_none());
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn microphone_hover_reaches_the_picker_and_leaving_the_card_closes_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut visual, app) = connected_app_fixture(cx);
+        for video in [false, true] {
+            visual.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.calls.update(cx, |calls, cx| {
+                        calls.review_microphone_menu(video);
+                        cx.notify();
+                    });
+                    app.show_call_devices(false, cx);
+                });
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let hover = |visual: &mut gpui::VisualTestContext, point| {
+                visual.simulate_mouse_move(point, None, gpui::Modifiers::default());
+                visual.run_until_parked();
+                visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            };
+            let mic = visual.debug_bounds("call-mic-group").expect("mute target");
+            hover(&mut visual, mic.center());
+            let menu = visual
+                .debug_bounds("live-input-menu")
+                .expect("input picker");
+            assert!(menu.bottom() <= mic.top());
+            hover(&mut visual, menu.center());
+            assert!(
+                visual.debug_bounds("live-input-menu").is_some(),
+                "picker closed on entry"
+            );
+            hover(&mut visual, gpui::point(gpui::px(4.), gpui::px(4.)));
+            assert!(visual.debug_bounds("live-input-menu").is_none());
+        }
     }
 
     #[gpui::test]
@@ -938,6 +1103,7 @@ pub(super) mod tests {
     fn navigation_rail_buttons_are_keyboard_reachable(cx: &mut gpui::TestAppContext) {
         let (mut cx, app) = connected_app_fixture(cx);
         cx.update(|window, cx| {
+            cx.set_global(RailProbe(cx.focus_handle()));
             window.refresh();
             window.draw(cx).clear(cx);
         });
@@ -947,11 +1113,19 @@ pub(super) mod tests {
         cx.read(|cx| assert_eq!(app.read(cx).destination(), Destination::Channels));
         cx.update(|window, cx| {
             window.blur(cx);
-            // The rail's expand button is the first stop now, ahead of the
-            // destinations.
-            for _ in 0..8 {
+            // Locate the actual button in the tab cycle. The number of
+            // preceding controls depends on the title bar and empty state.
+            let target = cx.global::<RailProbe>().0.clone();
+            for _ in 0..32 {
                 window.focus_next(cx);
+                if target.is_focused(window) {
+                    break;
+                }
             }
+            assert!(
+                target.is_focused(window),
+                "Communities missing from tab order"
+            );
         });
         cx.update(|window, cx| {
             window.refresh();
@@ -1777,5 +1951,169 @@ pub(super) mod tests {
             assert_eq!(app.read(cx).keyboard_owner, Some(KeyboardOwner::Root));
             assert!(!app.read(cx).keyboard_surfaces.composer);
         });
+    }
+
+    fn simulate_double_click(visual: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>) {
+        let modifiers = gpui::Modifiers::default();
+        for count in [1usize, 2usize] {
+            visual.simulate_event(gpui::MouseDownEvent {
+                position: pos,
+                modifiers,
+                button: gpui::MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            visual.simulate_event(gpui::MouseUpEvent {
+                position: pos,
+                modifiers,
+                button: gpui::MouseButton::Left,
+                click_count: count,
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn double_clicking_in_front_of_message_replies_while_double_clicking_text_keeps_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut visual, app) = connected_app_fixture(cx);
+        app.update(cx, |app, cx| {
+            app.account_jid = Some("1@s.whatsapp.net".into());
+            app.find_chat_mut("peer@example.invalid")
+                .unwrap()
+                .messages
+                .extend([
+                    velo_core::ChatMessage::new_incoming(
+                        "m-incoming".into(),
+                        "peer@example.invalid".into(),
+                        "Synthetic alpha beta".into(),
+                    ),
+                    velo_core::ChatMessage::new_outgoing(
+                        "m-outgoing".into(),
+                        "Synthetic outgoing reply".into(),
+                    ),
+                ]);
+            app.invalidate_message_cache("peer@example.invalid", cx);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Double-clicking a word inside the text bubble must NOT open reply.
+        let text_bounds = visual
+            .debug_bounds("message-text-wrap-m-incoming")
+            .expect("incoming message text wrap");
+        simulate_double_click(
+            &mut visual,
+            gpui::point(text_bounds.origin.x + gpui::px(8.), text_bounds.center().y),
+        );
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.reply_to.is_none(),
+                "double-clicking text inside bubble must keep text selection instead of replying"
+            );
+        });
+
+        // Double-clicking the empty space in front of the incoming bubble opens reply.
+        let incoming_row = visual.debug_bounds("row-m-incoming").expect("incoming row");
+        let incoming_bubble = visual
+            .debug_bounds("msg-m-incoming")
+            .expect("incoming bubble");
+        assert!(incoming_row.right() > incoming_bubble.right() + gpui::px(120.));
+        simulate_double_click(
+            &mut visual,
+            gpui::point(
+                incoming_row.right() - gpui::px(24.),
+                incoming_row.center().y,
+            ),
+        );
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.reply_to.as_ref().map(|d| d.message_id.as_str()),
+                Some("m-incoming")
+            );
+        });
+
+        // Double-clicking the open space in front (left) of an outgoing bubble switches reply.
+        let outgoing_row = visual.debug_bounds("row-m-outgoing").expect("outgoing row");
+        let outgoing_bubble = visual
+            .debug_bounds("msg-m-outgoing")
+            .expect("outgoing bubble");
+        assert!(outgoing_bubble.left() > outgoing_row.left() + gpui::px(120.));
+        simulate_double_click(
+            &mut visual,
+            gpui::point(outgoing_row.left() + gpui::px(24.), outgoing_row.center().y),
+        );
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.reply_to.as_ref().map(|d| d.message_id.as_str()),
+                Some("m-outgoing")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn standalone_sticker_renders_compact_without_outer_header_box(cx: &mut gpui::TestAppContext) {
+        let mut bytes = Vec::new();
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&image, 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let sticker_bytes = Arc::new(bytes);
+
+        let (mut visual, app) = connected_app_fixture(cx);
+        app.update(cx, |app, cx| {
+            let mut standalone =
+                velo_core::ChatMessage::new_outgoing("st-plain".into(), String::new());
+            standalone.media = Some(velo_core::MediaContent::sticker(
+                Arc::clone(&sticker_bytes),
+                "image/webp".into(),
+                false,
+                false,
+            ));
+
+            let mut quoted_sticker = velo_core::ChatMessage::new_incoming(
+                "st-quoted".into(),
+                "peer@example.invalid".into(),
+                String::new(),
+            );
+            quoted_sticker.media = Some(velo_core::MediaContent::sticker(
+                sticker_bytes,
+                "image/webp".into(),
+                false,
+                false,
+            ));
+            quoted_sticker.quoted = Some(velo_core::QuotedMessage {
+                message_id: "prior-1".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: "Account owner".into(),
+                preview: "Quoted prompt".into(),
+                kind: None,
+            });
+
+            app.find_chat_mut("peer@example.invalid")
+                .unwrap()
+                .messages
+                .extend([standalone, quoted_sticker]);
+            app.invalidate_message_cache("peer@example.invalid", cx);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let sticker_bounds = visual.debug_bounds("sticker-image").expect("sticker image");
+        assert!(
+            f32::from(sticker_bounds.size.width) <= 165.0
+                && f32::from(sticker_bounds.size.height) <= 165.0,
+            "sticker rendered too large: {:?}",
+            sticker_bounds.size
+        );
+        assert!(visual.debug_bounds("sticker-header-st-plain").is_none());
+        assert!(visual.debug_bounds("sticker-meta-st-plain").is_some());
+        assert!(visual.debug_bounds("sticker-header-st-quoted").is_some());
+        assert!(visual.debug_bounds("sticker-meta-st-quoted").is_some());
     }
 }

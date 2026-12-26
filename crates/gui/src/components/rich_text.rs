@@ -43,6 +43,7 @@ use velo_core::{Emphasis, LinkSpan, find_links_in, parse_rich_text};
 pub struct BubbleText {
     /// What the reader sees: the source with the markup characters removed.
     text: SharedString,
+    pub(super) leading: f32,
     /// The partition, empty for ordinary text — which is the common case, and
     /// the case that then costs one refcount per frame and nothing else.
     ///
@@ -58,6 +59,8 @@ pub struct BubbleText {
     /// `SharedString` on every frame copied peer-controlled text with the
     /// message length, over and over, for no new information.
     link_targets: Arc<[SharedString]>,
+    /// `@Name` tokens left after mentions were formatted for display.
+    mentions: Arc<[Range<usize>]>,
     business: Option<Arc<super::message_bubble::business::BusinessText>>,
 }
 
@@ -74,21 +77,27 @@ impl BubbleText {
             .iter()
             .map(|link| SharedString::from(link.target.as_str()))
             .collect();
+        let leading = crate::theme::metrics::message_leading(&rich.text);
+        let mentions = find_mention_spans(&rich.text).into();
         if rich.is_plain() {
             return Self {
                 text: rich.text.into(),
+                leading,
                 runs: Arc::from([]),
                 links,
                 link_targets,
+                mentions,
                 business: None,
             };
         }
         let runs = rich.runs();
         Self {
             text: rich.text.into(),
+            leading,
             runs: runs.into(),
             links,
             link_targets,
+            mentions,
             business: None,
         }
     }
@@ -169,13 +178,28 @@ pub(crate) fn render_message_segment(
     document_order: u64,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    if !parsed.links.is_empty() {
+    let content = message_segment(parsed, selection_key, document_order, cx);
+    if !gpui::reads_right_to_left(&parsed.text) {
+        return content;
+    }
+    // Arabic, Hebrew, Persian and Urdu start each line at the right.
+    use gpui::{ParentElement as _, Styled as _, div};
+    div().text_right().child(content).into_any_element()
+}
+
+fn message_segment(
+    parsed: &BubbleText,
+    selection_key: MessageSelection,
+    document_order: u64,
+    cx: &App,
+) -> gpui::AnyElement {
+    if !parsed.links.is_empty() || !parsed.mentions.is_empty() {
         return render_with_links(parsed, selection_key, document_order, cx).into_any_element();
     }
     if parsed.runs.is_empty() {
         // Keep the cheap plain-text layout while registering the same visible
         // text with GPUI's window selection model.
-        return SelectableRichText::new(
+        let content = SelectableRichText::new(
             "message-text",
             parsed.text.clone(),
             StyledText::new(parsed.text.clone()),
@@ -185,6 +209,26 @@ pub(crate) fn render_message_segment(
             document_order,
         )
         .into_any_element();
+        if let Some(index) = super::emoji_grid::glyph_index(&parsed.text) {
+            use gpui::{ParentElement as _, Styled as _, div};
+            let size = cx.product().metrics.text_title() * 1.65;
+            // Keep the real grapheme and selection hit target over the artwork.
+            return div()
+                .relative()
+                .size(size)
+                .child(super::emoji_art::glyph(index, size))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .text_size(size * 0.85)
+                        .line_height(size)
+                        .text_color(cx.theme().foreground.opacity(0.))
+                        .child(content),
+                )
+                .into_any_element();
+        }
+        return content;
     }
 
     let runs = &parsed.runs;
@@ -274,6 +318,10 @@ fn render_with_links(
         edges.push(link.range.start);
         edges.push(link.range.end);
     }
+    for mention in parsed.mentions.iter() {
+        edges.push(mention.start);
+        edges.push(mention.end);
+    }
     edges.sort_unstable();
     edges.dedup();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -299,11 +347,20 @@ fn render_with_links(
             .links
             .get(link_ix)
             .is_some_and(|link| link.range.start <= start && start < link.range.end);
-        if emphasis.is_plain() && !linked {
+        let mentioned = parsed
+            .mentions
+            .iter()
+            .any(|range| range.start <= start && start < range.end);
+        if emphasis.is_plain() && !linked && !mentioned {
             continue;
         }
         if linked {
             highlights.push((start..end, link_style(emphasis, metrics, ink)));
+        } else if mentioned {
+            let mut style = style_for(emphasis, metrics);
+            style.color = Some(cx.theme().primary);
+            style.font_weight = Some(FontWeight::SEMIBOLD);
+            highlights.push((start..end, style));
         } else {
             highlights.push((start..end, style_for(emphasis, metrics)));
         }
@@ -329,6 +386,36 @@ fn render_with_links(
         selection_key,
         document_order,
     )
+}
+
+/// `@Name` spans in already-formatted message text.
+fn find_mention_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut ix = 0;
+    while ix < bytes.len() {
+        if bytes[ix] == b'@' {
+            let before_ok = ix == 0
+                || !text[..ix]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric());
+            let rest = &text[ix + 1..];
+            let len = rest
+                .char_indices()
+                .take_while(|(_, ch)| !ch.is_whitespace())
+                .last()
+                .map(|(at, ch)| at + ch.len_utf8())
+                .unwrap_or(0);
+            if before_ok && len > 0 {
+                spans.push(ix..ix + 1 + len);
+                ix += 1 + len;
+                continue;
+            }
+        }
+        ix += 1;
+    }
+    spans
 }
 
 /// One run's appearance inside a link: its own emphasis, inked and underlined
@@ -363,6 +450,15 @@ mod tests {
     use gpui::prelude::FluentBuilder as _;
 
     use super::{BubbleText, render_rich_text};
+
+    #[test]
+    fn mixed_script_paragraphs_allow_room_for_stacked_marks() {
+        let compact = BubbleText::of("Até amanhã 👋").leading;
+        for source in ["Hi नमस्ते", "*हिन्दी* and English", "مرحبًا"]
+        {
+            assert!(BubbleText::of(source).leading > compact);
+        }
+    }
 
     /// Links are resolved where the rows are built, beside the markup — so a
     /// frame hands out ranges rather than scanning the peer's text again.

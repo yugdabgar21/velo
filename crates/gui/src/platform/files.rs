@@ -76,6 +76,31 @@ pub fn root() -> Result<PathBuf, String> {
     imp::root()
 }
 
+pub fn include_exports(entries: &mut Vec<Entry>, paths: impl IntoIterator<Item = PathBuf>) {
+    let mut seen: std::collections::HashSet<_> = entries.iter().map(|e| e.path.clone()).collect();
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        entries.push(Entry {
+            name: name.to_string_lossy().into_owned(),
+            category: Category::of(&path),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            path,
+        });
+    }
+}
+
 pub fn scan() -> Result<Vec<Entry>, String> {
     imp::scan()
 }
@@ -85,30 +110,43 @@ pub fn scan() -> Result<Vec<Entry>, String> {
 /// # Errors
 ///
 /// No home folder could be found.
-#[cfg(not(target_family = "wasm"))]
 pub fn downloads() -> Result<PathBuf, String> {
     imp::downloads()
 }
 
-/// `name` in `folder`, numbered " (1)", " (2)"… past any file already
-/// there, so a download never overwrites one.
+/// Export an existing cache file without racing another transfer of the same name.
+/// The exclusive create claims the name before copying a single byte.
 #[cfg(not(target_family = "wasm"))]
-pub fn unused_path(folder: &std::path::Path, name: &str) -> PathBuf {
-    let candidate = folder.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
+pub fn copy_unique(folder: &Path, source: &Path) -> std::io::Result<PathBuf> {
+    let name = source
+        .file_name()
+        .ok_or(std::io::ErrorKind::InvalidInput)?
+        .to_string_lossy();
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
-        _ => (name, None),
+        _ => (name.as_ref(), None),
     };
-    (1..10_000)
-        .map(|n| match extension {
-            Some(extension) => folder.join(format!("{stem} ({n}).{extension}")),
-            None => folder.join(format!("{stem} ({n})")),
-        })
-        .find(|path| !path.exists())
-        .unwrap_or(candidate)
+    let mut input = std::fs::File::open(source)?;
+    std::fs::create_dir_all(folder)?;
+    for n in 0..10_000 {
+        let path = match (n, extension) {
+            (0, _) => folder.join(name.as_ref()),
+            (_, Some(ext)) => folder.join(format!("{stem} ({n}).{ext}")),
+            (_, None) => folder.join(format!("{stem} ({n})")),
+        };
+        let mut output = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+            drop(output);
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        return Ok(path);
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 pub fn size_label(size: u64) -> String {
@@ -246,6 +284,9 @@ mod imp {
 #[cfg(target_family = "wasm")]
 mod imp {
     use super::*;
+    pub(super) fn downloads() -> Result<PathBuf, String> {
+        root()
+    }
     pub(super) fn root() -> Result<PathBuf, String> {
         Err("Your browser manages downloaded files in its Downloads view.".into())
     }
@@ -257,6 +298,23 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exports_include_only_known_existing_files_once() {
+        let path = std::env::temp_dir().join(format!("velo-export-{}.jpg", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"test").unwrap();
+        drop(file);
+        let mut list = Vec::new();
+        include_exports(
+            &mut list,
+            [path.clone(), path.clone(), std::env::temp_dir()],
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].size, 4);
+        assert_eq!(list[0].category, Category::Images);
+    }
+
     #[test]
     fn classifies_by_extension_without_case_or_substring_confusion() {
         assert_eq!(Category::of(Path::new("PHOTO.JPG")), Category::Images);
@@ -295,14 +353,21 @@ mod download_folder_tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("report.pdf"), b"x").unwrap();
         std::fs::write(folder.join("report (1).pdf"), b"x").unwrap();
-        assert_eq!(
-            super::unused_path(&folder, "report.pdf"),
-            folder.join("report (2).pdf")
-        );
-        assert_eq!(
-            super::unused_path(&folder, "new.txt"),
-            folder.join("new.txt")
-        );
+        let source = folder.join("cache").join("report.pdf");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"new file").unwrap();
+        let exports = std::thread::scope(|scope| {
+            let first = scope.spawn(|| super::copy_unique(&folder, &source).unwrap());
+            let second = super::copy_unique(&folder, &source).unwrap();
+            [first.join().unwrap(), second]
+        });
+        assert!(exports.contains(&folder.join("report (2).pdf")));
+        assert!(exports.contains(&folder.join("report (3).pdf")));
+        assert_eq!(std::fs::read(folder.join("report.pdf")).unwrap(), b"x");
+        assert_eq!(std::fs::read(folder.join("report (1).pdf")).unwrap(), b"x");
+        for path in exports {
+            assert_eq!(std::fs::read(path).unwrap(), b"new file");
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

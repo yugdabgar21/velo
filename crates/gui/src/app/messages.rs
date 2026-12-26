@@ -29,12 +29,18 @@ use velo_core::{ChatMessage, TypingSummary};
 pub enum TimelineItem {
     /// A heading over the messages of one day.
     DateDivider(DateTime<Utc>),
+    /// Where the unread tail of this opening starts. Kept for as long as the
+    /// chat stays open, even after the badge itself has cleared.
+    UnreadDivider { count: u32 },
     Message {
         /// Index into [`MessageListCache::messages`].
         ix: usize,
         /// Whether this message starts a new run by the same author, which
         /// decides the sender name and the gap above it.
         starts_run: bool,
+        /// Whether this message ends that run, which is the only bubble that
+        /// keeps the authored tail.
+        ends_run: bool,
     },
     /// Always last, when someone is typing.
     Typing(TypingSummary),
@@ -42,6 +48,13 @@ pub enum TimelineItem {
     /// message: it describes the chat rather than something that happened in
     /// it, so it is a row rather than a fabricated history entry.
     Encryption,
+}
+
+/// The unread snapshot kept for the chat currently open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadMark {
+    pub count: u32,
+    pub first_id: Option<String>,
 }
 
 /// The timeline's rows, as one frame will draw them.
@@ -69,6 +82,8 @@ pub struct MessageListCache {
     /// The typing row that was included, so its arrival — or a change of who
     /// is typing — rebuilds the rows.
     pub typing: Option<TypingSummary>,
+    /// The unread divider this opening is showing, if any.
+    pub unread: Option<UnreadMark>,
     /// The rows, dividers and typing indicator included.
     pub items: Arc<[TimelineItem]>,
     /// The messages the rows index into.
@@ -176,19 +191,29 @@ impl MessageListCache {
     fn row_matches(&self, ix: usize, other: &Self, other_ix: usize) -> bool {
         match (self.items.get(ix), other.items.get(other_ix)) {
             (
-                Some(TimelineItem::Message { ix, starts_run }),
+                Some(TimelineItem::Message {
+                    ix,
+                    starts_run,
+                    ends_run,
+                }),
                 Some(TimelineItem::Message {
                     ix: other_ix,
                     starts_run: other_starts_run,
+                    ends_run: other_ends_run,
                 }),
             ) => {
                 starts_run == other_starts_run
+                    && ends_run == other_ends_run
                     && self.messages.get(*ix).map(|m| &m.id)
                         == other.messages.get(*other_ix).map(|m| &m.id)
             }
             (Some(TimelineItem::DateDivider(day)), Some(TimelineItem::DateDivider(other_day))) => {
                 day == other_day
             }
+            (
+                Some(TimelineItem::UnreadDivider { count }),
+                Some(TimelineItem::UnreadDivider { count: other_count }),
+            ) => count == other_count,
             (Some(TimelineItem::Typing(summary)), Some(TimelineItem::Typing(other_summary))) => {
                 summary == other_summary
             }
@@ -201,18 +226,46 @@ impl MessageListCache {
 impl MessageListCache {
     /// Build the timeline for `messages`.
     pub fn new(messages: &[ChatMessage], is_group: bool, typing: Option<TypingSummary>) -> Self {
+        Self::with_unread(messages, is_group, typing, None)
+    }
+
+    /// Build the timeline, weaving in the unread divider this opening kept.
+    pub fn with_unread(
+        messages: &[ChatMessage],
+        is_group: bool,
+        typing: Option<TypingSummary>,
+        unread: Option<UnreadMark>,
+    ) -> Self {
         static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         Self {
             build: BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             message_count: messages.len(),
             language: crate::i18n::Language::current(),
             is_group,
-            items: build_items(messages, typing.clone()).into(),
+            items: build_items(messages, typing.clone(), unread.as_ref()).into(),
             typing,
+            unread,
             ids: messages.iter().map(BubbleIds::of).collect(),
             text: messages.iter().map(BubbleText::of_message).collect(),
             messages: messages.iter().cloned().map(Arc::new).collect(),
         }
+    }
+
+    /// A local cache read changes bytes only. Keep the parsed text, row IDs
+    /// and divider geometry, and invalidate just this row's measurement.
+    pub(super) fn patch_media(&mut self, ix: usize, message: &ChatMessage) -> Option<usize> {
+        if self.messages.get(ix)?.id != message.id {
+            return None;
+        }
+        let row = ix
+            + self
+                .items
+                .get(ix..)?
+                .iter()
+                .position(|item| matches!(item,TimelineItem::Message{ix:index,..} if *index==ix))?;
+        let cached = Arc::make_mut(&mut Arc::make_mut(&mut self.messages)[ix]);
+        cached.media = message.media.clone();
+        Some(row)
     }
 
     /// Whether this snapshot still describes the current inputs.
@@ -221,23 +274,53 @@ impl MessageListCache {
         message_count: usize,
         is_group: bool,
         typing: Option<&TypingSummary>,
+        unread: Option<&UnreadMark>,
     ) -> bool {
         self.language == crate::i18n::Language::current()
             && self.message_count == message_count
             && self.is_group == is_group
             && self.typing.as_ref() == typing
+            && self.unread.as_ref() == unread
+    }
+
+    /// The list row of the unread divider, when this opening has one.
+    pub fn unread_divider_row(&self) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|item| matches!(item, TimelineItem::UnreadDivider { .. }))
     }
 }
 
+/// The first loaded message the unread divider should sit above.
+pub fn first_unread_id(messages: &[ChatMessage], mark: &UnreadMark) -> Option<String> {
+    if let Some(id) = mark.first_id.as_deref()
+        && messages.iter().any(|message| message.id == id)
+    {
+        return Some(id.to_string());
+    }
+    messages
+        .iter()
+        .find(|message| !message.is_from_me && !message.is_read)
+        .map(|message| message.id.clone())
+}
+
 /// Weave dividers and the typing row into the message sequence.
-fn build_items(messages: &[ChatMessage], typing: Option<TypingSummary>) -> Vec<TimelineItem> {
+fn build_items(
+    messages: &[ChatMessage],
+    typing: Option<TypingSummary>,
+    unread: Option<&UnreadMark>,
+) -> Vec<TimelineItem> {
     // One divider per day plus one row per message, plus the typing row.
-    let mut items = Vec::with_capacity(messages.len() + 5);
+    let mut items = Vec::with_capacity(messages.len() + 6);
     // Only over real history: on an empty chat the pane shows an empty state,
     // and a lone encryption notice above nothing reads as a broken screen.
     if !messages.is_empty() {
         items.push(TimelineItem::Encryption);
     }
+
+    let unread_before = unread
+        .filter(|mark| mark.count > 0)
+        .and_then(|mark| first_unread_id(messages, mark));
 
     for (ix, message) in messages.iter().enumerate() {
         let previous = ix.checked_sub(1).map(|prev| &messages[prev]);
@@ -250,15 +333,40 @@ fn build_items(messages: &[ChatMessage], typing: Option<TypingSummary>) -> Vec<T
         if needs_divider {
             items.push(TimelineItem::DateDivider(message.timestamp));
         }
+        let unread_here = unread_before.as_deref() == Some(message.id.as_str());
+        if unread_here && let Some(mark) = unread {
+            items.push(TimelineItem::UnreadDivider { count: mark.count });
+        }
 
         // A run is broken by a different author, a change of side, or a
         // divider — after a date heading the next message reads as a first.
         let starts_run = needs_divider
+            || unread_here
             || previous
                 .map(|prev| prev.sender != message.sender || prev.is_from_me != message.is_from_me)
                 .unwrap_or(true);
 
-        items.push(TimelineItem::Message { ix, starts_run });
+        items.push(TimelineItem::Message {
+            ix,
+            starts_run,
+            ends_run: true,
+        });
+    }
+
+    for ix in 0..items.len() {
+        if !matches!(items[ix], TimelineItem::Message { .. }) {
+            continue;
+        }
+        let ends_run = !matches!(
+            items.get(ix + 1),
+            Some(TimelineItem::Message {
+                starts_run: false,
+                ..
+            })
+        );
+        if let TimelineItem::Message { ends_run: slot, .. } = &mut items[ix] {
+            *slot = ends_run;
+        }
     }
 
     if let Some(summary) = typing {
@@ -301,6 +409,7 @@ mod tests {
                 .flex_col()
                 .children(self.rows.iter().cloned().map(|(jid, is_group, message)| {
                     let props = BubbleProps {
+                        reaction_at: None,
                         chat_jid: jid.into(),
                         ids: BubbleIds::of(&message),
                         selection_order: 0,
@@ -312,6 +421,7 @@ mod tests {
                         is_own_number: false,
                         quoted_sender_is_self: false,
                         starts_run: true,
+                        ends_run: true,
                         video_player_state: None,
                         video_frame: None,
                         decoded_image: None,
@@ -327,6 +437,7 @@ mod tests {
                         pinned: false,
                         selecting: false,
                         selected: false,
+                        reaction_names: std::collections::HashMap::new(),
                     };
                     render_message_bubble(props, self.app.clone(), layout, cx)
                 }))
@@ -357,14 +468,14 @@ mod tests {
     #[test]
     fn a_cached_timeline_is_invalid_in_another_language() {
         let mut cache = MessageListCache::new(&[], false, None);
-        assert!(cache.is_valid_for(0, false, None));
+        assert!(cache.is_valid_for(0, false, None, None));
         cache.language = match crate::i18n::Language::current() {
             crate::i18n::Language::English => crate::i18n::Language::Portuguese,
             crate::i18n::Language::Portuguese | crate::i18n::Language::Hindi => {
                 crate::i18n::Language::English
             }
         };
-        assert!(!cache.is_valid_for(0, false, None));
+        assert!(!cache.is_valid_for(0, false, None, None));
     }
 
     #[test]
@@ -382,6 +493,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 TimelineItem::DateDivider(_) => "divider",
+                TimelineItem::UnreadDivider { .. } => "unread",
                 TimelineItem::Message { .. } => "message",
                 TimelineItem::Typing(_) => "typing",
                 TimelineItem::Encryption => "encryption",
@@ -396,7 +508,7 @@ mod tests {
     /// already synchronized to one row.
     #[test]
     fn a_new_chat_with_somebody_typing_has_a_row_to_draw() {
-        let items = build_items(&[], Some(typing(&["Ana"])));
+        let items = build_items(&[], Some(typing(&["Ana"])), None);
         assert_eq!(kinds(&items), vec!["typing"]);
         assert!(
             !items.is_empty(),
@@ -454,6 +566,57 @@ mod tests {
     /// A rebuild is the signal that something inside a row changed, and it is
     /// the only one when the count did not move.
     #[test]
+    fn media_patch_preserves_other_rows_and_prior_snapshots() {
+        let mut photo = ChatMessage::new_outgoing("picture".into(), "caption".into());
+        let next = ChatMessage::new_outgoing("next".into(), "text".into());
+        let mut cache = MessageListCache::new(&[photo.clone(), next], false, None);
+        let old = cache.clone();
+        photo.media = Some(velo_core::MediaContent::image(
+            Arc::new(vec![1, 2, 3]),
+            "image/jpeg".into(),
+            false,
+        ));
+        assert_eq!(cache.patch_media(1, &photo), None);
+        assert_eq!(cache.patch_media(0, &photo), Some(2));
+        assert!(old.messages[0].media.is_none());
+        assert!(cache.messages[0].media.is_some());
+        assert!(Arc::ptr_eq(&old.messages[1], &cache.messages[1]));
+        assert!(Arc::ptr_eq(&old.items, &cache.items));
+    }
+
+    #[test]
+    #[ignore = "manual synthetic timeline cost comparison"]
+    fn media_patch_cost() {
+        let messages: Vec<_> = (0..10_000)
+            .map(|i| {
+                ChatMessage::new_outgoing(format!("m{i}"), "A message with **formatting**".into())
+            })
+            .collect();
+        let cache = MessageListCache::new(&messages, false, None);
+        let mut updated = messages[9500].clone();
+        updated.media = Some(velo_core::MediaContent::image(
+            Arc::new(vec![1, 2, 3]),
+            "image/jpeg".into(),
+            false,
+        ));
+        let start = wacore::time::Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(MessageListCache::new(&messages, false, None));
+        }
+        let full = start.elapsed() / 5;
+        let start = wacore::time::Instant::now();
+        for _ in 0..100 {
+            let mut view = cache.clone();
+            assert!(view.patch_media(9500, &updated).is_some());
+            std::hint::black_box(view);
+        }
+        eprintln!(
+            "10k rows, mean rebuild {full:?}, media patch {:?}",
+            start.elapsed() / 100
+        );
+    }
+
+    #[test]
     fn every_build_of_the_rows_is_its_own() {
         let messages = [message("a", false, at(14, 9))];
         let first = MessageListCache::new(&messages, false, None);
@@ -464,7 +627,7 @@ mod tests {
 
     #[test]
     fn the_first_message_is_always_dated() {
-        let items = build_items(&[message("a", false, at(14, 9))], None);
+        let items = build_items(&[message("a", false, at(14, 9))], None, None);
         assert_eq!(kinds(&items), vec!["encryption", "divider", "message"]);
     }
 
@@ -476,7 +639,7 @@ mod tests {
             message("a", false, at(15, 8)),
         ];
         assert_eq!(
-            kinds(&build_items(&messages, None)),
+            kinds(&build_items(&messages, None, None)),
             vec![
                 "encryption",
                 "divider",
@@ -495,7 +658,7 @@ mod tests {
             message("a", false, at(14, 10)),
             message("b", false, at(14, 11)),
         ];
-        let items = build_items(&messages, None);
+        let items = build_items(&messages, None, None);
         let runs: Vec<bool> = items
             .iter()
             .filter_map(|item| match item {
@@ -504,6 +667,14 @@ mod tests {
             })
             .collect();
         assert_eq!(runs, vec![true, false, true]);
+        let ends: Vec<bool> = items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::Message { ends_run, .. } => Some(*ends_run),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, vec![false, true, true]);
     }
 
     #[test]
@@ -514,7 +685,7 @@ mod tests {
             message("a", false, at(14, 23)),
             message("a", false, at(15, 8)),
         ];
-        let items = build_items(&messages, None);
+        let items = build_items(&messages, None, None);
         let TimelineItem::Message { starts_run, .. } = items[4] else {
             panic!("expected a message after the second divider");
         };
@@ -527,11 +698,35 @@ mod tests {
             message("a", false, at(14, 9)),
             message("a", true, at(14, 10)),
         ];
-        let items = build_items(&messages, None);
+        let items = build_items(&messages, None, None);
         let TimelineItem::Message { starts_run, .. } = items[3] else {
             panic!("expected a second message");
         };
         assert!(starts_run, "our own reply is not a continuation of theirs");
+    }
+
+    #[test]
+    fn an_unread_divider_sits_above_the_first_unread_message() {
+        let mut first = message("a", false, at(14, 9));
+        first.is_read = true;
+        let mut unread = message("a", false, at(14, 10));
+        unread.is_read = false;
+        let items = build_items(
+            &[first, unread.clone()],
+            None,
+            Some(&UnreadMark {
+                count: 1,
+                first_id: Some(unread.id.clone()),
+            }),
+        );
+        assert_eq!(
+            kinds(&items),
+            vec!["encryption", "divider", "message", "unread", "message"]
+        );
+        let TimelineItem::Message { starts_run, .. } = items[4] else {
+            panic!("the first unread message starts a new run");
+        };
+        assert!(starts_run);
     }
 
     #[test]
@@ -544,7 +739,7 @@ mod tests {
             total: 1,
             kind: velo_core::ComposingKind::Text,
         };
-        let items = build_items(&[message("a", false, at(14, 9))], Some(summary));
+        let items = build_items(&[message("a", false, at(14, 9))], Some(summary), None);
         assert_eq!(
             kinds(&items),
             vec!["encryption", "divider", "message", "typing"]
@@ -555,13 +750,13 @@ mod tests {
     fn the_rows_survive_a_reason_to_rebuild() {
         let messages = vec![message("a", false, at(14, 9))];
         let cache = MessageListCache::new(&messages, false, None);
-        assert!(cache.is_valid_for(1, false, None));
+        assert!(cache.is_valid_for(1, false, None, None));
         assert!(
-            !cache.is_valid_for(2, false, None),
+            !cache.is_valid_for(2, false, None, None),
             "a new message is a new row"
         );
         assert!(
-            !cache.is_valid_for(1, true, None),
+            !cache.is_valid_for(1, true, None, None),
             "grouping decides sender names, so it decides run breaks"
         );
     }
@@ -570,7 +765,7 @@ mod tests {
     fn typing_arriving_rebuilds_the_rows() {
         let messages = vec![message("a", false, at(14, 9))];
         let cache = MessageListCache::new(&messages, false, None);
-        assert!(!cache.is_valid_for(1, false, Some(&typing(&["Ana"]))));
+        assert!(!cache.is_valid_for(1, false, Some(&typing(&["Ana"])), None));
     }
 
     /// A second typist in a group adds an avatar to the row, so a summary
@@ -579,8 +774,8 @@ mod tests {
     fn a_changed_typing_summary_rebuilds_the_rows() {
         let messages = vec![message("a", false, at(14, 9))];
         let cache = MessageListCache::new(&messages, true, Some(typing(&["Ana"])));
-        assert!(cache.is_valid_for(1, true, Some(&typing(&["Ana"]))));
-        assert!(!cache.is_valid_for(1, true, Some(&typing(&["Ana", "Marcos"]))));
+        assert!(cache.is_valid_for(1, true, Some(&typing(&["Ana"])), None));
+        assert!(!cache.is_valid_for(1, true, Some(&typing(&["Ana", "Marcos"])), None));
     }
 
     #[gpui::test]

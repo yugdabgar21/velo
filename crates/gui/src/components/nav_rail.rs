@@ -61,7 +61,7 @@ pub fn render_nav_rail(
     // way into your profile and Settings, as in the desktop messengers.
     account: Option<crate::components::AccountSummary>,
     // A newer Velo, when one is out: drawn above Settings until installed.
-    update: Option<String>,
+    update: &crate::updates::UpdateState,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     cx: &App,
@@ -88,13 +88,20 @@ pub fn render_nav_rail(
         layout.rail_width()
     };
 
+    let surface = crate::theme::material::panel(cx, cx.theme().sidebar);
     let base = div()
         .id("navigation-rail")
         .tab_group()
         .flex_shrink_0()
         .flex()
         .gap(gap)
-        .bg(cx.theme().sidebar)
+        .bg(surface)
+        .relative()
+        .child(div().absolute().inset_0().bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(cx.theme().primary.opacity(0.07), 0.),
+            gpui::linear_color_stop(cx.theme().primary.opacity(0.), 1.),
+        )))
         .border_color(cx.theme().border);
 
     let base = if is_mobile {
@@ -113,11 +120,13 @@ pub fn render_nav_rail(
             .w(thickness)
             .overflow_y_scroll()
             .flex_col()
-            .when(expanded, |el| el.items_stretch().px(metrics.space_sm()))
-            .when(!expanded, |el| el.items_center())
+            // Anchor the icon column while the rail changes width. Centering
+            // in the animated width sent every control sideways on collapse.
+            .px(metrics.space_sm())
+            .when(expanded, |el| el.items_stretch())
+            .when(!expanded, |el| el.items_start())
             .justify_start()
             .pt(metrics.space_md())
-            .border_r_1()
     };
 
     let toggle_entity = entity.clone();
@@ -151,14 +160,14 @@ pub fn render_nav_rail(
         })
         .collect::<Vec<_>>();
 
-    base
+    let rail = base
         // Expand or collapse, at the head of the strip.
         .when(!is_mobile, |el| {
             el.child(
                 div()
                     .flex()
-                    .when(expanded, |row| row.justify_end())
-                    .when(!expanded, |row| row.justify_center())
+                    .w(target)
+                    .justify_center()
                     .pb(metrics.space_sm())
                     .child(
                         Button::new("nav-expand")
@@ -182,16 +191,8 @@ pub fn render_nav_rail(
             )
         })
         .children(destinations)
-        // A hairline between where conversations are and the screens beside them.
         .when(!is_mobile, |el| {
-            el.child(
-                div()
-                    .my(metrics.space_sm())
-                    .h(metrics.hairline())
-                    .when(expanded, |rule| rule.w_full())
-                    .when(!expanded, |rule| rule.w(target * 0.6))
-                    .bg(cx.theme().border),
-            )
+            el.child(div().h(metrics.space_md()).flex_shrink_0())
         })
         .child(render_item(
             Item {
@@ -253,8 +254,9 @@ pub fn render_nav_rail(
         // Settings and your photo sit at the foot of the strip, apart from the
         // places you go between: they are about you, not about a conversation.
         .when(!is_mobile, |el| el.child(div().flex_1()))
-        .children(update.map(|version| {
-            crate::motion::pop_in(
+        .when_some(update.available(), |rail, release| {
+            let version = &release.version;
+            rail.child(crate::motion::pop_in(
                 div().child(render_item(
                     Item {
                         id: "nav-update".into(),
@@ -270,8 +272,48 @@ pub fn render_nav_rail(
                     move |_, cx| update_entity.update(cx, |app, cx| app.install_update(cx)),
                 )),
                 gpui::ElementId::Name(format!("nav-update-{version}").into()),
+            ))
+        })
+        .when_some(update.progress(), |rail, progress| {
+            let label = progress.label();
+            let action = if progress.verifying {
+                "Verifying"
+            } else {
+                "Downloading"
+            };
+            let ring = match progress.percent() {
+                Some(percent) if !progress.verifying => {
+                    gpui_component::progress::ProgressCircle::new("update-ring")
+                        .value(percent as f32)
+                        .accessibility_label(label.clone())
+                        .color(cx.theme().primary)
+                        .size(metrics.rail_icon())
+                        .into_any_element()
+                }
+                _ => parts::transfer_ring("update-activity".into(), cx),
+            };
+            let app = entity.clone();
+            rail.child(
+                Button::new("nav-update-progress")
+                    .ghost()
+                    .h(target)
+                    .w(target)
+                    .rounded_full()
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .child(ring)
+                    .when(expanded, |button| {
+                        let button = button.w_full().justify_start();
+                        button.gap(gap).child(action)
+                    })
+                    .on_click(move |_, window, cx| {
+                        app.update(cx, |app, cx| {
+                            app.open_settings(window, cx);
+                            app.set_settings_section(crate::app::SettingsSection::Advanced, cx);
+                        });
+                    }),
             )
-        }))
+        })
         .child(render_item(
             Item {
                 id: "nav-settings".into(),
@@ -322,6 +364,7 @@ pub fn render_nav_rail(
                                 div()
                                     .text_size(metrics.text_micro())
                                     .text_color(cx.theme().muted_foreground)
+                                    .truncate()
                                     .child("Profile & account"),
                             ),
                     )
@@ -333,7 +376,8 @@ pub fn render_nav_rail(
                     })
                 })
         }))
-        .when(!is_mobile, |el| el.pb(metrics.space_lg()))
+        .when(!is_mobile, |el| el.pb(metrics.space_lg()));
+    rail.when(!is_mobile, |rail| rail.overflow_x_hidden())
 }
 
 fn destination_icon(destination: Destination) -> Icon {
@@ -367,7 +411,7 @@ fn render_item(
         badge,
     } = item;
     let ink = if selected {
-        cx.theme().foreground
+        cx.theme().primary_foreground
     } else {
         parts::subtle(cx)
     };
@@ -386,20 +430,30 @@ fn render_item(
         .h(target)
         .flex()
         .items_center()
-        .rounded(metrics.radius_lg())
-        .when(selected, |el| el.bg(cx.theme().list_active))
+        .rounded_full()
+        .when(selected, |el| el.primary().bg(cx.theme().primary))
         .cursor_pointer()
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(icon.size(metrics.rail_icon()).text_color(ink));
+    #[cfg(test)]
+    if id == Destination::Communities.id()
+        && let Some(probe) = cx.try_global::<crate::app::RailProbe>()
+    {
+        button = button.track_focus(&probe.0);
+    }
     if expanded {
         button = button
             .w_full()
             .justify_start()
             .gap(metrics.space_md())
-            .px(metrics.space_md())
+            .pl((target - metrics.rail_icon()) * 0.5)
+            .pr(metrics.space_sm())
+            .overflow_hidden()
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(metrics.text_body())
                     .text_color(ink)
                     .when(selected, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
@@ -416,20 +470,10 @@ fn render_item(
         .relative()
         .flex_shrink_0()
         .when(!expanded, |el| el.size(target))
-        .child(button)
-        // The accent bar, flush with the strip's edge.
-        .when(selected, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(-metrics.space_xs())
-                    .top(target * 0.3)
-                    .h(target * 0.4)
-                    .w(metrics.space_xxs())
-                    .rounded_full()
-                    .bg(cx.theme().primary),
-            )
+        .when(selected, |surface| {
+            surface.rounded_full().bg(cx.theme().primary).shadow_md()
         })
+        .child(button)
         // Compact: the count rides the icon's corner, inside the target so
         // it is never clipped and never covers the next item.
         .when(!expanded && badge > 0, |el| {

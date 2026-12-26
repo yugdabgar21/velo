@@ -1,6 +1,7 @@
 //! Settings → Velo Labs: experimental features, each with its own switch,
 //! all off until the master switch and their own are both on.
 
+use crate::theme::liquid_glass::LiquidSurface as _;
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::switch::Switch;
@@ -60,7 +61,8 @@ fn flask(on: bool, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
                 Animation::new(crate::motion::duration(std::time::Duration::from_millis(
                     1600,
                 )))
-                .repeat(),
+                .repeat_synced()
+                .with_max_fps(30.),
                 move |el, t| {
                     let t = (t + delay).fract();
                     el.bottom(size * (0.3 + 0.55 * t)).opacity((1.0 - t) * 0.9)
@@ -91,7 +93,7 @@ fn flask(on: bool, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
                 }),
         )
         .when(
-            on && crate::motion::duration(std::time::Duration::from_millis(100)).as_millis() > 1,
+            on && crate::motion::continuous(crate::motion::level()) && !cx.reduce_motion(),
             |el| el.children((0..3).map(bubble)),
         )
 }
@@ -189,7 +191,7 @@ pub fn render(
             .gap(metrics.space_xl())
             .p(metrics.space_xl())
             .rounded(metrics.radius_xl())
-            .bg(cx.theme().secondary)
+            .glass_card(cx.theme().secondary, cx)
             .when(on, |el| {
                 el.border_1().border_color(cx.theme().primary.opacity(0.4))
             })
@@ -220,6 +222,8 @@ pub fn render(
             )
             .child(
                 Switch::new("labs-master")
+                    .accessibility_label("Velo Labs")
+                    .large()
                     .checked(on)
                     .cursor_pointer()
                     .on_click(move |checked, _, cx| {
@@ -691,6 +695,7 @@ pub fn render(
                                             quick_replies: std::mem::take(&mut l.quick_replies),
                                             reminders: std::mem::take(&mut l.reminders),
                                             voice_speed: l.voice_speed,
+                                            auto_download: l.auto_download,
                                             ..Labs::default()
                                         }
                                     },

@@ -139,14 +139,19 @@ impl WhatsAppApp {
     ///
     /// Into memory only: the viewer is the preview, and nothing reaches the
     /// disk until the reader presses Save.
-    pub(super) fn fetch_viewer_picture(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn fetch_viewer_picture(&mut self, cx: &mut Context<Self>) {
         let Some(jid) = self.viewer.read(cx).jid().map(str::to_string) else {
             return;
         };
         let Some(message) = self.media_viewer_message(cx) else {
             return;
         };
-        if !super::viewer::needs_full_fetch(message) || self.is_downloading(&message.id) {
+        if crate::labs::hidden_by_delete(message)
+            || !super::viewer::needs_full_fetch(message)
+            || self.is_downloading(&message.id)
+            || (self.selected_chat.as_deref() == Some(jid.as_str())
+                && self.is_document_downloading(&message.id))
+        {
             return;
         }
         let Some(downloadable) = message
@@ -424,6 +429,7 @@ impl WhatsAppApp {
             || self.close_schedule_picker(cx)
             || self.close_scheduled_list(cx)
             || self.cancel_chat_confirmation(cx)
+            || self.cancel_invite_prompt(cx)
             || self.cancel_forward_picker(cx)
         {
             return;
@@ -438,11 +444,31 @@ impl WhatsAppApp {
             self.close_settings(cx);
             return;
         }
+        if self.contact_info_open
+            && self.group_panel.is_some()
+            && self.responsive_layout(window, cx).show_chat_area()
+        {
+            self.close_group_panel(window, cx);
+            return;
+        }
+        if self.contact_info_open
+            && self.member_search.is_some()
+            && self.responsive_layout(window, cx).show_chat_area()
+        {
+            self.hide_members(window, cx);
+            return;
+        }
         if self.close_conversation_search(cx) {
             return;
         }
         if self.is_searching(cx) {
             self.clear_search(window, cx);
+            return;
+        }
+        // An open microphone goes before anything that is merely on screen.
+        if let Some(input) = self.input_area.clone()
+            && input.update(cx, |view, cx| view.discard_dictation(window, cx))
+        {
             return;
         }
         if self.cancel_message_edit(window, cx) {
@@ -459,6 +485,7 @@ impl WhatsAppApp {
         if self.responsive_layout(window, cx).show_chat_area()
             && (self.contact_info_open || self.shared_files_open)
         {
+            self.group_panel = None;
             self.contact_info_open = false;
             self.shared_files_open = false;
             cx.notify();
@@ -516,14 +543,16 @@ impl WhatsAppApp {
         self.cancel_reply(cx);
         self.close_media_viewer(cx);
         self.close_conversation_search(cx);
+        self.member_search = None;
+        self.group_panel = None;
         self.contact_info_open = false;
         self.shared_files_open = false;
         // The composer is shared by every conversation, so closing without
         // stashing its text would silently discard a half-written message that
         // reopening the chat could no longer find.
         if let Some(input) = self.input_area.clone() {
-            let text = input.update(cx, |view, cx| view.swap_text("", window, cx));
-            if text.trim().is_empty() {
+            let text = input.update(cx, |view, cx| view.swap_content("".into(), window, cx));
+            if text.text().trim().is_empty() {
                 if self.drafts.remove(&jid).is_some() {
                     self.invalidate_chat_cache();
                 }
@@ -634,7 +663,49 @@ impl WhatsAppApp {
             .update(cx, |settings, cx| settings.set_accent(accent, window, cx));
     }
 
-    /// Choose how much the interface moves.
+    /// Follow the system's light/dark appearance, or stop following it.
+    pub fn set_follow_system(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_follow_system(on, window, cx)
+        });
+    }
+
+    /// The preset drawn while the system is light.
+    pub fn set_light_theme(
+        &mut self,
+        preset: crate::theme::Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_light_theme(preset, window, cx)
+        });
+    }
+
+    /// The preset drawn while the system is dark.
+    pub fn set_dark_theme(
+        &mut self,
+        preset: crate::theme::Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_dark_theme(preset, window, cx)
+        });
+    }
+
+    /// Preview an opaque interface without changing the saved wallpaper.
+    pub fn set_reduce_transparency(
+        &mut self,
+        reduce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_reduce_transparency(reduce, window, cx)
+        });
+    }
+
     pub fn set_theme_motion(
         &mut self,
         motion: crate::motion::MotionLevel,
@@ -665,6 +736,12 @@ impl WhatsAppApp {
     ) {
         self.settings.update(cx, |settings, cx| {
             settings.set_wallpaper(wallpaper, window, cx)
+        });
+    }
+
+    pub fn set_message_scale(&mut self, scale: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_message_scale(scale, window, cx)
         });
     }
 

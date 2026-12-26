@@ -1,11 +1,12 @@
 //! Linking a phone: the QR code, the pair code, and the steps to reach them.
 
+use crate::theme::liquid_glass::LiquidSurface as _;
 use std::sync::Arc;
 
 use gpui::{App, Image, ImageFormat, ImageSource, IntoElement, ParentElement, Styled, div, img};
 use gpui_component::ActiveTheme as _;
 
-use super::centered_view;
+use super::welcome;
 use crate::components::parts;
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use velo_core::{CachedQrCode, Issued, Lifetime};
@@ -51,7 +52,14 @@ pub fn render_pairing_view(
 ) -> impl IntoElement + use<> {
     let metrics = cx.product().metrics;
 
-    centered_view("pairing-screen", metrics.space_xxl())
+    let intro = div()
+        .w(metrics.scaled(325.))
+        .max_w_full()
+        .flex_grow(1.)
+        .flex()
+        .flex_col()
+        .gap(metrics.space_xxl())
+        .child(welcome::brand(cx))
         .children(retained.map(|entity| {
             gpui_component::button::Button::new("pairing-retained-history")
                 .label(crate::tr!(BackToRetainedHistory))
@@ -63,7 +71,7 @@ pub fn render_pairing_view(
             div()
                 .flex()
                 .flex_col()
-                .items_center()
+                .items_start()
                 .gap(metrics.space_md())
                 .child(
                     div()
@@ -79,7 +87,14 @@ pub fn render_pairing_view(
                         .child(crate::tr!(ThisDeviceStaysLinkedUntilYouUnlinkIt)),
                 ),
         )
-        .child(render_steps(metrics, cx))
+        .child(render_steps(metrics, cx));
+    let codes = div()
+        .w(metrics.qr_size())
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(metrics.space_md())
         .child(render_qr(qr_code.map(|qr| &qr.value), metrics, cx))
         // Each bar under the credential it describes. Drawn once at the foot
         // of the screen it could only ever have described one of them, and
@@ -103,7 +118,17 @@ pub fn render_pairing_view(
                     metrics,
                     cx,
                 ))
-        }))
+        }));
+    let panel = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .items_center()
+        .gap(metrics.space_xxxl())
+        .child(intro)
+        .child(codes);
+    welcome::frame("pairing-screen", 760., panel, cx)
 }
 
 /// What to do on the phone, in order.
@@ -116,7 +141,7 @@ fn render_steps(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
         crate::tr!(GoToSettingsLinkedDevices),
         crate::tr!(TapLinkADeviceAndScanThisCode),
     ];
-    let subtle = parts::subtle(cx);
+    let subtle = cx.theme().primary;
 
     div()
         .flex()
@@ -132,9 +157,7 @@ fn render_steps(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
                         .size(metrics.space_xxl())
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
+                        .bg(cx.theme().primary.opacity(0.12))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -207,7 +230,7 @@ fn render_pair_code(code: String, metrics: Metrics, cx: &App) -> impl IntoElemen
                     .px(metrics.space_lg())
                     .py(metrics.space_md())
                     .rounded(metrics.radius_md())
-                    .bg(cx.theme().secondary)
+                    .glass_card(cx.theme().secondary, cx)
                     .border_1()
                     .border_color(cx.theme().border)
                     .font_family(cx.theme().mono_font_family.clone())
@@ -250,7 +273,7 @@ fn render_expiry(
                 .w_full()
                 .h(metrics.space_xs())
                 .rounded_full()
-                .bg(cx.theme().secondary)
+                .glass_card(cx.theme().secondary, cx)
                 .child(
                     div()
                         .h_full()

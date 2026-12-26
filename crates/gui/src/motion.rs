@@ -1,13 +1,6 @@
-//! Motion: the few short animations the interface uses, in one place.
-//!
-//! Every one is brief (well under a quarter of a second) and eases out, so it
-//! reads as the interface settling rather than performing. GPUI's animation
-//! element already honours the system's reduce-motion preference — the
-//! element simply renders at its end state — so nothing here checks for it.
-//!
-//! Offsets are paint-only (`top`/`left` on a relatively positioned element),
-//! never layout: the virtual message list measures rows, and a row whose
-//! height changed while it animated would make the whole timeline jump.
+//! Native GPUI motion. Persistent spring IDs retain velocity across changes.
+//! Keep movement inside fixed hit targets and measured message rows.
+//! GPUI resolves animations immediately for system reduced motion.
 
 use std::time::Duration;
 
@@ -41,10 +34,10 @@ impl MotionLevel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Minimal => "Minimal",
-            Self::Balanced => "Balanced",
-            Self::Expressive => "Expressive",
+            Self::Off => crate::tr!(MotionOff),
+            Self::Minimal => crate::tr!(MotionMinimal),
+            Self::Balanced => crate::tr!(MotionBalanced),
+            Self::Expressive => crate::tr!(MotionExpressive),
         }
     }
 
@@ -115,16 +108,266 @@ pub fn is_fresh(at: chrono::DateTime<chrono::Utc>) -> bool {
     age >= chrono::TimeDelta::zero() && age < FRESH_WINDOW
 }
 
+/// Minimal and Off never request recurring frames. Let the system's own
+/// reduced-motion setting win even for a user who selected Expressive.
+pub fn continuous(level: MotionLevel) -> bool {
+    matches!(level, MotionLevel::Balanced | MotionLevel::Expressive)
+}
+
+fn delay_seconds(index: usize, level: MotionLevel) -> f32 {
+    let interval = match level {
+        MotionLevel::Off | MotionLevel::Minimal => 0.,
+        MotionLevel::Balanced => 0.015,
+        MotionLevel::Expressive => 0.022,
+    };
+    index.min(4) as f32 * interval
+}
+
+/// Response is local to the interaction. MotionLevel remains the user's global limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Snappy,
+    Smooth,
+    Bouncy,
+    Interactive,
+    Fluid,
+    Instant,
+}
+
+impl Profile {
+    fn resolve(self, mode: MotionLevel) -> Self {
+        match (mode, self) {
+            (MotionLevel::Off | MotionLevel::Minimal, _) => Self::Instant,
+            (MotionLevel::Balanced, Self::Bouncy) => Self::Smooth,
+            _ => self,
+        }
+    }
+
+    fn spring(self) -> Option<gpui::SpringConfig> {
+        let (stiffness, damping) = match self {
+            Self::Snappy => (1600., 80.),
+            Self::Smooth => (1156., 68.),
+            Self::Bouncy => (1024., 53.),
+            Self::Interactive => (2304., 96.),
+            Self::Fluid => (784., 56.),
+            Self::Instant => return None,
+        };
+        Some(gpui::SpringConfig::new(stiffness, damping, 1.))
+    }
+}
+
+/// A layout transition has to be sampled before building the element tree.
+/// Otherwise the rail paints one width while virtual rows wrap to another.
+#[derive(Default)]
+pub(crate) struct LayoutSpring {
+    sample: Option<(wacore::time::Instant, gpui::SpringState, f32)>,
+}
+
+impl LayoutSpring {
+    pub fn sample(&mut self, expanded: bool, window: &gpui::Window, cx: &gpui::App) -> f32 {
+        let target = if expanded { 1. } else { 0. };
+        let mode = level();
+        let now = wacore::time::Instant::now();
+        let rest = gpui::SpringState {
+            position: target,
+            velocity: 0.,
+        };
+        let Some((last, state, previous)) = self.sample else {
+            self.sample = Some((now, rest, target));
+            return target;
+        };
+        if state.position == target && state.velocity == 0.
+            || !continuous(mode)
+            || cx.reduce_motion()
+        {
+            self.sample = Some((now, rest, target));
+            return target;
+        }
+        let spring = Profile::Fluid.spring().expect("fluid has a spring");
+        // Integrate the old target up to the instant of interruption.
+        let step = spring.step(
+            state,
+            previous,
+            now.saturating_duration_since(last).as_secs_f32().min(0.10),
+        );
+        if spring.is_settled(step, target, 0.002) {
+            self.sample = Some((now, rest, target));
+            return target;
+        }
+        self.sample = Some((now, step, target));
+        window.request_animation_frame();
+        step.position.clamp(0., 1.)
+    }
+}
+
+/// Drive a stable element between two states with GPUI's frame clock.
+/// No timer, no queued transitions and no initial animation on mount.
+pub fn transition<E: IntoElement + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    selected: bool,
+    paint: impl FnOnce(E, f32) -> E + 'static,
+) -> gpui::AnyElement {
+    transition_with(Profile::Snappy, element, id, selected, paint)
+}
+
+pub(crate) fn transition_with<E: IntoElement + 'static>(
+    profile: Profile,
+    element: E,
+    id: impl Into<ElementId>,
+    selected: bool,
+    paint: impl FnOnce(E, f32) -> E + 'static,
+) -> gpui::AnyElement {
+    let target = if selected { 1.0 } else { 0.0 };
+    let Some(spring) = profile.resolve(level()).spring() else {
+        return paint(element, target).into_any_element();
+    };
+    element
+        .with_spring(
+            id,
+            gpui::SpringAnimation::new(spring)
+                .to(target)
+                .with_epsilon(0.002),
+            paint,
+        )
+        .into_any_element()
+}
+
+/// Spring a value towards `target`: a tab's marker, how full a bar is. Unlike
+/// [`transition`] the resting places are not just on and off. Nothing moves
+/// on mount.
+pub(crate) fn glide<E: IntoElement + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    target: f32,
+    paint: impl FnOnce(E, f32) -> E + 'static,
+) -> gpui::AnyElement {
+    let Some(spring) = Profile::Smooth.resolve(level()).spring() else {
+        return paint(element, target).into_any_element();
+    };
+    element
+        .with_spring(
+            id,
+            gpui::SpringAnimation::new(spring)
+                .to(target)
+                .with_epsilon(0.002),
+            paint,
+        )
+        .into_any_element()
+}
+
 /// Fade in from transparent.
 pub fn fade_in<E>(element: E, id: impl Into<ElementId>) -> impl IntoElement
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id,
-        Animation::new(duration(ENTER)).with_easing(ease_out_quint()),
-        |el, t| el.opacity(t),
-    )
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(duration(ENTER)).with_easing(ease_out_quint()),
+            |el, t| el.opacity(t),
+        )
+        .into_any_element()
+}
+
+/// A one-shot arrival uses the same analytic spring as interruptible controls.
+/// Sample elapsed time directly so dropped frames never extend the animation.
+/// Opacity is kept separate from the slight Expressive overshoot.
+fn arrival(mode: MotionLevel, t: f32) -> f32 {
+    if t >= 1. || mode == MotionLevel::Off {
+        return 1.;
+    }
+    if mode == MotionLevel::Minimal {
+        return 1. - (1. - t).powi(3);
+    }
+    let seconds = if mode == MotionLevel::Expressive {
+        0.30
+    } else {
+        0.23
+    };
+    let Some(spring) = Profile::Bouncy.resolve(mode).spring() else {
+        return 1.;
+    };
+    spring
+        .step(
+            gpui::SpringState {
+                position: 0.,
+                velocity: 0.,
+            },
+            1.,
+            t * seconds,
+        )
+        .position
+}
+
+/// Arm motion only for newly appended messages in the visible conversation.
+/// Keep no message bodies, and bound bursts even if the list isn't painting.
+#[derive(Default)]
+pub(crate) struct Arrivals(std::collections::VecDeque<(String, String, wacore::time::Instant)>);
+
+impl Arrivals {
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.0.len()
+    }
+    pub(crate) fn record(&mut self, jid: &str, id: &str) {
+        if self.0.len() == 24 {
+            self.0.pop_front();
+        }
+        self.0
+            .push_back((jid.to_owned(), id.to_owned(), wacore::time::Instant::now()));
+    }
+    pub(crate) fn assigned(&mut self, jid: &str, local: &str, id: &str) {
+        if let Some((_, key, _)) = self
+            .0
+            .iter_mut()
+            .rev()
+            .find(|(j, k, _)| j == jid && k == local)
+        {
+            id.clone_into(key);
+        }
+    }
+
+    pub(crate) fn start(&self, jid: &str, id: &str) -> Option<wacore::time::Instant> {
+        let limit = duration(ARRIVE);
+        self.0
+            .iter()
+            .rev()
+            .take_while(|(_, _, at)| at.elapsed() < limit)
+            .find(|(chat, message, _)| chat == jid && message == id)
+            .map(|(_, _, at)| *at)
+    }
+}
+
+/// Use the live event's clock so a remounted row continues from the same
+/// point. Relative paint offsets leave virtual-list measurements intact.
+pub(crate) fn message_in<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: ElementId,
+    at: wacore::time::Instant,
+    outgoing: bool,
+    distance: Pixels,
+) -> gpui::AnyElement {
+    let mode = level();
+    let span = duration(ARRIVE);
+    let travel = travel(distance);
+    let remaining = span.saturating_sub(at.elapsed());
+    if remaining.is_zero() || mode == MotionLevel::Off {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(id, Animation::new(remaining), move |el, _| {
+            let t = (at.elapsed().as_secs_f32() / span.as_secs_f32()).min(1.);
+            let offset = travel * (1. - arrival(mode, t));
+            el.relative()
+                .top(offset * if outgoing { 1.5 } else { 0.75 })
+                .left(offset * if outgoing { 0.35 } else { -0.45 })
+                .opacity(0.4 + 0.6 * (t * 2.5).min(1.))
+        })
+        .into_any_element()
 }
 
 /// Fade in while rising `distance` into place.
@@ -132,12 +375,18 @@ pub fn rise_in<E>(element: E, id: impl Into<ElementId>, distance: Pixels) -> imp
 where
     E: IntoElement + Styled + 'static,
 {
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
     let distance = travel(distance);
-    element.with_animation(
-        id,
-        Animation::new(duration(ARRIVE)).with_easing(ease_out_quint()),
-        move |el, t| el.relative().top(distance * (1.0 - t)).opacity(t),
-    )
+    let mode = level();
+    element
+        .with_animation(id, Animation::new(duration(ARRIVE)), move |el, t| {
+            el.relative()
+                .top(distance * (1.0 - arrival(mode, t)))
+                .opacity((t * 2.).min(1.))
+        })
+        .into_any_element()
 }
 
 /// One of a list arriving together, each a beat after the one before: a
@@ -151,24 +400,31 @@ pub fn stagger_in<E>(
 where
     E: IntoElement + Styled + 'static,
 {
-    const BEAT: f32 = 0.028;
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
     let distance = travel(distance);
     let each = duration(ARRIVE).as_secs_f32();
-    let delay = BEAT * index as f32 * (each / ARRIVE.as_secs_f32().max(f32::EPSILON));
+    let mode = level();
+    let delay = delay_seconds(index, mode);
     let total = each + delay;
-    element.with_animation(
-        id,
-        Animation::new(Duration::from_secs_f32(total.max(0.001))),
-        move |el, t| {
-            let local = if each <= 0.0 {
-                1.0
-            } else {
-                ((t * total - delay) / each).clamp(0.0, 1.0)
-            };
-            let eased = 1.0 - (1.0 - local).powi(5);
-            el.relative().top(distance * (1.0 - eased)).opacity(eased)
-        },
-    )
+    element
+        .with_animation(
+            id,
+            Animation::new(Duration::from_secs_f32(total.max(0.001))),
+            move |el, t| {
+                let local = if each <= 0.0 {
+                    1.0
+                } else {
+                    ((t * total - delay) / each).clamp(0.0, 1.0)
+                };
+                let eased = arrival(mode, local);
+                el.relative()
+                    .top(distance * (1.0 - eased))
+                    .opacity(eased.min(1.))
+            },
+        )
+        .into_any_element()
 }
 
 /// Fade in while sliding `distance` in from the right — a side panel.
@@ -176,12 +432,18 @@ pub fn slide_in_right<E>(element: E, id: impl Into<ElementId>, distance: Pixels)
 where
     E: IntoElement + Styled + 'static,
 {
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
     let distance = travel(distance);
-    element.with_animation(
-        id,
-        Animation::new(duration(ENTER)).with_easing(ease_out_quint()),
-        move |el, t| el.relative().left(distance * (1.0 - t)).opacity(t),
-    )
+    let mode = level();
+    element
+        .with_animation(id, Animation::new(duration(ARRIVE)), move |el, t| {
+            el.relative()
+                .left(distance * (1.0 - arrival(mode, t)))
+                .opacity((t * 2.).min(1.))
+        })
+        .into_any_element()
 }
 
 /// A quick fade for a control that has just replaced another in the same
@@ -190,44 +452,143 @@ pub fn swap_in<E>(element: E, id: impl Into<ElementId>) -> impl IntoElement
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id,
-        Animation::new(duration(SWAP)).with_easing(ease_out_quint()),
-        |el, t| el.opacity(t),
-    )
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(duration(SWAP)).with_easing(ease_out_quint()),
+            |el, t| el.opacity(t),
+        )
+        .into_any_element()
 }
 
-/// A slow, endless pulse for something happening right now — someone
+/// A slow, recurring pulse for something happening right now — someone
 /// typing. The one looping motion in the app, and it only runs while the
 /// thing it describes does.
 pub fn breathe<E>(element: E, id: impl Into<ElementId>) -> impl IntoElement
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id,
-        Animation::new(duration(BREATH))
-            .repeat()
-            .with_easing(gpui::pulsating_between(0.55, 1.0)),
-        |el, t| el.opacity(t),
-    )
+    if !continuous(level()) {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(duration(BREATH))
+                .repeat_synced()
+                .with_max_fps(30.)
+                .with_easing(gpui::pulsating_between(0.55, 1.0)),
+            |el, t| el.opacity(t),
+        )
+        .into_any_element()
 }
 
-/// A brief overshoot in opacity and a settle — a badge or count changing.
+/// A single fade for a changed badge or count.
 pub fn pop_in<E>(element: E, id: impl Into<ElementId>) -> impl IntoElement
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id,
-        Animation::new(duration(POP)).with_easing(ease_out_quint()),
-        |el, t| el.opacity(0.35 + 0.65 * t),
-    )
+    if level() == MotionLevel::Off {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(duration(POP)).with_easing(ease_out_quint()),
+            |el, t| el.opacity(0.35 + 0.65 * t),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn off_and_minimal_have_no_loop_or_cascade() {
+        for mode in [MotionLevel::Off, MotionLevel::Minimal] {
+            assert!(!continuous(mode));
+            assert_eq!(delay_seconds(usize::MAX, mode), 0.);
+        }
+    }
+
+    #[test]
+    fn even_the_last_item_starts_in_under_a_tenth_of_a_second() {
+        for mode in MotionLevel::ALL {
+            assert!(delay_seconds(usize::MAX, mode) < 0.1);
+            assert_eq!(delay_seconds(usize::MAX, mode), delay_seconds(4, mode));
+        }
+    }
+
+    #[test]
+    fn live_arrivals_are_scoped_and_bounded() {
+        let mut arrivals = Arrivals::default();
+        arrivals.record("room", "first");
+        assert!(arrivals.start("other", "first").is_none());
+        let clock = arrivals.0[0].2;
+        arrivals.assigned("room", "first", "remote");
+        assert_eq!(arrivals.0[0].1, "remote");
+        assert_eq!(arrivals.0[0].2, clock);
+        for n in 0..30 {
+            arrivals.record("room", &n.to_string());
+        }
+        assert_eq!(arrivals.0.len(), 24);
+        assert!(arrivals.start("room", "remote").is_none());
+    }
+
+    #[test]
+    fn arrivals_settle_without_overshooting_in_balanced_mode() {
+        assert_eq!(arrival(MotionLevel::Off, 0.), 1.);
+        for mode in [MotionLevel::Balanced, MotionLevel::Expressive] {
+            assert_eq!(arrival(mode, 0.), 0.);
+            assert_eq!(arrival(mode, 1.), 1.);
+            let limit = if mode == MotionLevel::Expressive {
+                1.012
+            } else {
+                1.
+            };
+            for frame in 0..=240 {
+                assert!((0.0..=limit).contains(&arrival(mode, frame as f32 / 240.)));
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_response_matches_across_display_rates() {
+        for profile in [
+            Profile::Snappy,
+            Profile::Smooth,
+            Profile::Bouncy,
+            Profile::Interactive,
+            Profile::Fluid,
+        ] {
+            for mode in [MotionLevel::Off, MotionLevel::Minimal] {
+                assert!(profile.resolve(mode).spring().is_none());
+            }
+            let config = profile.spring().unwrap();
+            for hz in [60, 90, 120, 144, 165, 240] {
+                let dt = 1.0 / hz as f32;
+                let mut state = gpui::SpringState {
+                    position: 0.,
+                    velocity: 0.,
+                };
+                for target in [1., 0., 1.] {
+                    let expected = config.step(state, target, 0.08);
+                    let frames = (0.08 / dt).floor() as usize;
+                    for _ in 0..frames {
+                        state = config.step(state, target, dt);
+                    }
+                    state = config.step(state, target, 0.08 - frames as f32 * dt);
+                    assert!((state.position - expected.position).abs() < 0.0001);
+                    assert!((state.velocity - expected.velocity).abs() < 0.001);
+                }
+                assert!((config.step(state, 1., 0.5).position - 1.).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn only_just_arrived_messages_are_fresh() {

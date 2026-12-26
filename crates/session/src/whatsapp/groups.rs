@@ -11,13 +11,82 @@
 //! as membership notifications arrive, and invalidates it when the server
 //! says its snapshot is stale. That list is what this asks for.
 
+mod administration;
+
+use whatsapp_rust::features::NewsletterRole;
 use whatsapp_rust::wacore_binary::jid::{Jid, JidExt as _};
 
-use velo_core::{GroupMember, GroupRoster, PostingBlock};
+use velo_core::{GroupMember, GroupRoster, GroupSummary, PostingBlock};
 
 use super::WhatsAppClient;
 use super::history::own_jids;
 use crate::exec::Task;
+
+/// Persist the row before requesting a scoped subject lookup. This also
+/// works for groups with no messages and no participant notice yet.
+pub(super) async fn materialize_group(
+    store: &velo_chat_store::ChatStore,
+    signal: &super::chat_names::ChatNameResolveSignal,
+    group: &Jid,
+    at_ms: i64,
+) {
+    if let Err(e) = store.group_joined(group, at_ms) {
+        log::warn!("could not queue joined group: {e}");
+        return;
+    }
+    if let Some(name) = signal.take_subject(group) {
+        let _ = store.set_chat_name(group, name);
+    }
+    if let Err(e) = store.flush().await {
+        log::warn!("could not commit joined group: {e}");
+        return;
+    }
+    signal.request_forced([group.to_string()]);
+}
+
+pub(super) fn own_membership_change(
+    action: &wacore::stanza::groups::GroupNotificationAction,
+    mine: &[String],
+) -> Option<bool> {
+    use wacore::stanza::groups::GroupNotificationAction as Action;
+    let joined = match action {
+        Action::Create { .. } => return Some(true),
+        Action::Add { .. } => true,
+        Action::Remove { .. } => false,
+        _ => return None,
+    };
+    crate::group_notice::participants_of(action)
+        .iter()
+        .any(|p| {
+            [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|alias| mine.contains(&alias.to_non_ad_string()))
+        })
+        .then_some(joined)
+}
+
+/// The leave IQ acknowledgement has no membership payload. Check the
+/// participating overview before publishing success, allowing propagation
+/// once without replaying the mutation or downloading any participant lists.
+async fn leave_confirmed(
+    client: &std::sync::Arc<whatsapp_rust::Client>,
+    group: &Jid,
+) -> Result<(), String> {
+    let groups = client.groups();
+    let sent = groups.leave(group).await;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            crate::exec::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        match groups.list_participating().await {
+            Ok(list) if !list.iter().any(|entry| entry.id == *group) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => return sent.map_err(|e| e.to_string()),
+        }
+    }
+    Err("WhatsApp still lists this account as a group member".to_owned())
+}
 
 enum RosterRead {
     CacheOnly,
@@ -37,40 +106,206 @@ fn posting_block(announce_only: bool, in_group: bool, self_admin: bool) -> Optio
     }
 }
 
+/// Confirmed posting state from metadata that answered.
+fn posting_state(
+    announce_only: bool,
+    in_group: bool,
+    self_admin: bool,
+) -> (bool, Option<PostingBlock>) {
+    (true, posting_block(announce_only, in_group, self_admin))
+}
+
+/// Posting state that nobody has confirmed yet. The window treats this as
+/// "checking" and keeps the composer hidden.
+fn unknown_posting_state() -> (bool, Option<PostingBlock>) {
+    (false, None)
+}
+
+/// A channel's posting state from the role the server reported.
+fn channel_posting_state(role: Option<NewsletterRole>) -> (bool, Option<PostingBlock>) {
+    match role {
+        Some(NewsletterRole::Owner | NewsletterRole::Admin) => (true, None),
+        _ => (true, Some(PostingBlock::ChannelFollower)),
+    }
+}
+
 /// A channel has no member list to give, only this account's role in it.
 async fn channel_roster(
     client: &std::sync::Arc<whatsapp_rust::Client>,
     channel: Jid,
     source: RosterRead,
 ) -> GroupRoster {
-    use whatsapp_rust::features::NewsletterRole;
-    let posting_blocked = match source {
+    let (posting_known, posting_blocked) = match source {
         RosterRead::AllowNetwork => match client.newsletter().get_metadata(&channel).await {
-            Ok(meta) => match meta.role {
-                Some(NewsletterRole::Owner | NewsletterRole::Admin) => None,
-                _ => Some(PostingBlock::ChannelFollower),
-            },
+            Ok(meta) => channel_posting_state(meta.role),
             Err(error) => {
                 log::debug!("this account's role in a channel is unknown: {error}");
-                None
+                unknown_posting_state()
             }
         },
-        RosterRead::CacheOnly => None,
+        RosterRead::CacheOnly => unknown_posting_state(),
     };
     GroupRoster {
         jid: channel.to_string(),
         members: Vec::new(),
+        details: None,
         posting_blocked,
+        posting_known,
+    }
+}
+
+/// Whether the account's own PN or LID appears among the participants.
+fn participants_include_self(
+    participants: &[whatsapp_rust::features::GroupParticipant],
+    mine: &[String],
+) -> bool {
+    participants.iter().any(|participant| {
+        [
+            Some(&participant.jid),
+            participant.lid.as_ref(),
+            participant.phone_number.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|alias| mine.contains(&alias.to_non_ad_string()))
+    })
+}
+
+/// Fetch authoritative membership for online reads and preflight checks.
+async fn live_roster(
+    client: &std::sync::Arc<whatsapp_rust::Client>,
+    group: &Jid,
+    adding: Option<&str>,
+) -> Result<GroupRoster, String> {
+    live_roster_with_pairs(client, group, adding)
+        .await
+        .map(|(roster, _)| roster)
+}
+
+/// [`live_roster`], and the LID/number pairs the server listed beside it.
+///
+/// The server decides who may see a number: a member whose number is hidden
+/// from this account arrives without one, and no pair is made for them. The
+/// pairs stay out of the roster itself, whose addresses are what membership
+/// commands are checked against, and never appear in an error.
+async fn live_roster_with_pairs(
+    client: &std::sync::Arc<whatsapp_rust::Client>,
+    group: &Jid,
+    adding: Option<&str>,
+) -> Result<(GroupRoster, Vec<(String, String)>), String> {
+    let meta = client
+        .groups()
+        .fetch_metadata(group)
+        .await
+        .map_err(|e| e.to_string())?;
+    if meta.id.to_non_ad_string() != group.to_non_ad_string() {
+        return Err("Unexpected group metadata".into());
+    }
+    let mine = own_jids(client);
+    let owner = meta.creator.as_ref().map(|jid| jid.to_non_ad_string());
+    let mut protected_members = Vec::new();
+    let mut pairs = Vec::new();
+    let mut members = Vec::with_capacity(meta.participants.len());
+    for p in &meta.participants {
+        let mut is_self = false;
+        let mut protected = p.is_super_admin();
+        for alias in [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let address = alias.to_non_ad_string();
+            is_self |= mine.contains(&address);
+            protected |= owner.as_ref() == Some(&address);
+            if adding == Some(address.as_str()) {
+                return Err("Member already present".into());
+            }
+        }
+        if p.jid.is_lid()
+            && let Some(pn) = p.phone_number.as_ref().filter(|pn| pn.is_pn())
+        {
+            pairs.push((p.jid.user.to_string(), pn.user.to_string()));
+        }
+        let jid = p.jid.to_non_ad_string();
+        if protected {
+            protected_members.push(jid.clone());
+        }
+        members.push(GroupMember {
+            jid,
+            name: None,
+            phone: None,
+            is_self,
+            is_admin: p.is_admin() || p.is_super_admin(),
+        });
+    }
+    let in_group = members.iter().any(|m| m.is_self);
+    let self_admin = members.iter().any(|m| m.is_self && m.is_admin);
+    let (posting_known, posting_blocked) =
+        posting_state(meta.is_announcement, in_group, self_admin);
+    let roster = GroupRoster {
+        jid: group.to_string(),
+        members,
+        posting_blocked,
+        details: in_group.then(|| {
+            Box::new(GroupSummary {
+                description: meta.description,
+                announce_only: meta.is_announcement,
+                locked: meta.is_locked,
+                protected_members,
+            })
+        }),
+        posting_known,
+    };
+    Ok((roster, pairs))
+}
+
+/// Keep the pairs a member list came with, and redraw what was waiting.
+///
+/// Only pairs this session had no number for are written, so opening a group
+/// again costs neither a write nor a reload.
+async fn learn_pairs(
+    live: &super::Session,
+    pairs: Vec<(String, String)>,
+    reload: &tokio::sync::Notify,
+) {
+    let mut fresh = Vec::new();
+    for (lid, pn) in pairs {
+        if !live
+            .names
+            .identity(&live.client, &Jid::lid(lid.as_str()))
+            .await
+            .has_phone
+        {
+            fresh.push((lid, pn));
+        }
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    match live
+        .client
+        .add_lid_pn_mappings(
+            fresh.clone(),
+            whatsapp_rust::lid_pn_cache::LearningSource::Other,
+        )
+        .await
+    {
+        Ok(_) => {
+            // The same person may already hold rows under both addresses.
+            if let Err(error) = live.chat_store.reconcile_message_mappings(&fresh) {
+                log::warn!("could not queue message identity reconciliation: {error}");
+            }
+            live.names.forget();
+            reload.notify_one();
+        }
+        Err(error) => log::warn!("could not keep the numbers of a group's members: {error}"),
     }
 }
 
 impl WhatsAppClient {
     /// Everyone in `jid`, named the way every other surface names them.
     ///
-    /// Through [`Groups::routing_info`], the cache-preferred participant
-    /// lookup exposed by the companion upstream API PR. Repeated opens are
-    /// therefore served from the existing routing cache; only cache misses
-    /// reach the network.
+    /// Use the server's current list and roles online. Retain the routing
+    /// cache as a read-only fallback when metadata is unavailable.
     ///
     /// Names come from the [`NameBook`](crate::names::NameBook) like a
     /// bubble's do, so the same person is not "Ana" over their message and a
@@ -92,6 +327,7 @@ impl WhatsAppClient {
         source: RosterRead,
     ) -> Task<Result<GroupRoster, String>> {
         let session = self.session.clone();
+        let reload = self.reload.clone();
         self.exec.spawn(async move {
             let group: Jid = jid.parse().map_err(|_| "not a chat address".to_string())?;
             if group.is_newsletter() {
@@ -106,6 +342,21 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            if matches!(source, RosterRead::AllowNetwork)
+                && let Ok((mut roster, pairs)) =
+                    live_roster_with_pairs(&live.client, &group, None).await
+            {
+                learn_pairs(&live, pairs, &reload).await;
+                for member in &mut roster.members {
+                    if !member.is_self
+                        && let Ok(jid) = member.jid.parse::<Jid>()
+                    {
+                        member.name = live.names.known(&live.client, &jid, None).await;
+                        member.phone = live.names.phone_behind(&live.client, &jid).await;
+                    }
+                }
+                return Ok(roster);
+            }
             let info = match source {
                 RosterRead::AllowNetwork => live
                     .client
@@ -138,65 +389,32 @@ impl WhatsAppClient {
                 // Not looked up for this account: it is drawn as "You", and
                 // asking would put the owner's own address-book entry — or
                 // their number — in a line about everybody else.
-                let name = if is_self {
-                    None
+                let (name, phone) = if is_self {
+                    (None, None)
                 } else {
-                    live.names.known(&live.client, participant, None).await
+                    (
+                        live.names.known(&live.client, participant, None).await,
+                        live.names.phone_behind(&live.client, participant).await,
+                    )
                 };
                 members.push(GroupMember {
                     jid: participant.to_string(),
                     name,
+                    phone,
                     is_self,
                     is_admin: false,
                 });
             }
-            // Who may post is not in the routing list, which is all the send
-            // path needs. The full metadata is one more query, and only made
-            // when the network is allowed: offline, the box stays as it was.
-            let posting_blocked = match source {
-                RosterRead::AllowNetwork => {
-                    match live.client.groups().fetch_metadata(&group).await {
-                        Ok(meta) => {
-                            let admins: Vec<String> = meta
-                                .participants
-                                .iter()
-                                .filter(|p| p.is_admin() || p.is_super_admin())
-                                .flat_map(|p| {
-                                    [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
-                                        .into_iter()
-                                        .flatten()
-                                        .map(|j| j.to_non_ad_string())
-                                })
-                                .collect();
-                            for member in &mut members {
-                                let bare = member
-                                    .jid
-                                    .parse::<Jid>()
-                                    .map(|j| j.to_non_ad_string())
-                                    .unwrap_or_else(|_| member.jid.clone());
-                                member.is_admin = admins.contains(&bare);
-                            }
-                            let in_group = meta.participants.iter().any(|p| {
-                                [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|j| mine.contains(&j.to_non_ad_string()))
-                            });
-                            let self_admin = admins.iter().any(|a| mine.contains(a));
-                            posting_block(meta.is_announcement, in_group, self_admin)
-                        }
-                        Err(error) => {
-                            log::debug!("who may post in a group is unknown: {error}");
-                            None
-                        }
-                    }
-                }
-                RosterRead::CacheOnly => None,
-            };
+            // The routing list says who is in the group, never who may post,
+            // and it is all that is left when the authoritative metadata
+            // could not be read: the answer stays unknown rather than
+            // pretending posting is open.
             Ok(GroupRoster {
                 jid: group.to_string(),
                 members,
-                posting_blocked,
+                posting_blocked: None,
+                details: None,
+                posting_known: false,
             })
         })
     }
@@ -250,6 +468,7 @@ impl WhatsAppClient {
                 .fetch_metadata(&group)
                 .await
                 .map_err(|e| e.to_string())?;
+            let is_member = participants_include_self(&meta.participants, &own_jids(&live.client));
             Ok(GroupDetails {
                 jid: meta.id.to_string(),
                 subject: meta.subject.unwrap_or_default(),
@@ -267,6 +486,7 @@ impl WhatsAppClient {
                     .collect(),
                 announce_only: meta.is_announcement,
                 locked: meta.is_locked,
+                is_member,
             })
         })
     }
@@ -373,6 +593,30 @@ impl WhatsAppClient {
         participant_jid: String,
         action: ParticipantChange,
     ) -> Task<Result<usize, String>> {
+        self.change_participant(group_jid, participant_jid, action, None)
+    }
+
+    /// A desktop confirmation is valid only for the account that saw it.
+    /// Check fresh roles on the same live client used for the write.
+    pub fn administer_member(
+        &self,
+        group: String,
+        actor: String,
+        participant: String,
+        action: ParticipantChange,
+    ) -> Task<Result<(), String>> {
+        let task = self.change_participant(group, participant, action, Some(actor));
+        self.exec
+            .spawn(async move { task.await.map_err(|e| e.to_string())?.map(|_| ()) })
+    }
+
+    fn change_participant(
+        &self,
+        group_jid: String,
+        participant_jid: String,
+        action: ParticipantChange,
+        actor: Option<String>,
+    ) -> Task<Result<usize, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let group: Jid = group_jid
@@ -382,6 +626,17 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            if let Some(actor) = &actor {
+                if !group.is_group() || !(participant.is_pn() || participant.is_lid())
+                    || participant.to_non_ad_string() != participant_jid {
+                    return Err("Invalid group or member address".into());
+                }
+                let adding = (action == ParticipantChange::Add).then_some(participant_jid.as_str());
+                let roster = live_roster(&live.client, &group, adding).await?;
+                if !roster.permits_change(actor, &participant_jid, action) {
+                    return Err("Group membership or permissions changed".into());
+                }
+            }
             let groups = live.client.groups();
             let answers = match action {
                 ParticipantChange::Add => groups
@@ -403,6 +658,10 @@ impl WhatsAppClient {
             };
             let applied = answers.iter().filter(|a| a.is_ok()).count();
             if applied == 0 {
+                if actor.is_some() {
+                    // An invitation token in a refusal is not a display string.
+                    return Err("Group did not approve this change".into());
+                }
                 // Each field is the server's own word for why, and any of them
                 // is more useful than the bare "did not work". `add_request`
                 // is a V4 invite the phone has to approve, which is a refusal
@@ -452,10 +711,74 @@ impl WhatsAppClient {
         })
     }
 
+    /// Group metadata behind an invite code, without joining.
+    pub fn preview_group_invite(&self, invite_code: String) -> Task<Result<GroupDetails, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let meta = live
+                .client
+                .groups()
+                .get_invite_info(&invite_code)
+                .await
+                .map_err(|_| "this invite link is invalid or has expired".to_string())?;
+            // Invite previews can omit our participant even after a successful
+            // join. Check the participating overview by group ID in that case.
+            let mut is_member =
+                participants_include_self(&meta.participants, &own_jids(&live.client));
+            let mut count = meta.participants.len();
+            if !is_member {
+                is_member = match live.client.groups().list_participating().await {
+                    Ok(groups) => groups.iter().any(|entry| {
+                        if entry.id != meta.id {
+                            return false;
+                        }
+                        if let Some(total) = entry.participant_count {
+                            count = total as usize;
+                        }
+                        true
+                    }),
+                    Err(_) => live.resolve_chat_names.known_member(&meta.id),
+                };
+            }
+            if let Some(name) = meta.subject.as_deref() {
+                live.resolve_chat_names.remember_subject(&meta.id, name);
+            }
+            if is_member {
+                // An invite to a group this account already belongs to is an
+                // "Open", so make sure the local chat list has its row even
+                // when the group was joined elsewhere and never hydrated here.
+                let _ = live.chat_store.ensure_chat(&meta.id);
+                if let Some(subject) = meta
+                    .subject
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    let _ = live.chat_store.set_chat_name(&meta.id, subject.to_string());
+                }
+                let _ = live.chat_store.flush().await;
+            }
+            Ok(GroupDetails {
+                jid: meta.id.to_string(),
+                subject: meta.subject.unwrap_or_default(),
+                description: meta.description,
+                owner_jid: meta.creator.map(|j| j.to_string()),
+                participant_count: count,
+                participants: Vec::new(),
+                announce_only: meta.is_announcement,
+                locked: meta.is_locked,
+                is_member,
+            })
+        })
+    }
+
     /// Join a group through its invite code.
     pub fn join_group(&self, invite_code: String) -> Task<Result<JoinGroupView, String>> {
         use whatsapp_rust::wacore::iq::groups::JoinGroupResult;
 
+        let ui = self.ui_sender.clone();
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
@@ -468,10 +791,24 @@ impl WhatsAppClient {
                 .await
                 .map_err(|e| e.to_string())?
             {
-                JoinGroupResult::Joined(jid) => Ok(JoinGroupView {
-                    jid: jid.to_string(),
-                    pending_approval: false,
-                }),
+                JoinGroupResult::Joined(jid) => {
+                    live.resolve_chat_names.group_changed(&jid, true);
+                    materialize_group(
+                        &live.chat_store,
+                        &live.resolve_chat_names,
+                        &jid,
+                        wacore::time::now_millis(),
+                    )
+                    .await;
+                    let _ = ui.send(velo_core::UiEvent::GroupMembershipChanged {
+                        jid: jid.to_string(),
+                        joined: true,
+                    });
+                    Ok(JoinGroupView {
+                        jid: jid.to_string(),
+                        pending_approval: false,
+                    })
+                }
                 JoinGroupResult::PendingApproval(jid) => Ok(JoinGroupView {
                     jid: jid.to_string(),
                     pending_approval: true,
@@ -482,6 +819,7 @@ impl WhatsAppClient {
 
     /// Leave a group.
     pub fn leave_group(&self, group_jid: String) -> Task<Result<(), String>> {
+        let ui = self.ui_sender.clone();
         let session = self.session.clone();
         self.exec.spawn(async move {
             let group: Jid = group_jid
@@ -490,11 +828,13 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            live.client
-                .groups()
-                .leave(group)
-                .await
-                .map_err(|e| e.to_string())
+            leave_confirmed(&live.client, &group).await?;
+            live.resolve_chat_names.group_changed(&group, false);
+            let _ = ui.send(velo_core::UiEvent::GroupMembershipChanged {
+                jid: group_jid,
+                joined: false,
+            });
+            Ok(())
         })
     }
 
@@ -606,6 +946,8 @@ pub struct GroupDetails {
     pub participants: Vec<GroupParticipantView>,
     pub announce_only: bool,
     pub locked: bool,
+    /// Whether this account is already among the group's participants.
+    pub is_member: bool,
 }
 
 /// One member with its role.
@@ -616,14 +958,7 @@ pub struct GroupParticipantView {
     pub is_superadmin: bool,
 }
 
-/// What to do to a group participant.
-#[derive(Debug, Clone, Copy)]
-pub enum ParticipantChange {
-    Add,
-    Remove,
-    Promote,
-    Demote,
-}
+pub use velo_core::ParticipantChange;
 
 /// One pending membership request.
 #[derive(Debug, Clone)]
@@ -669,25 +1004,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_membership_tracks_only_our_own_add_and_remove() {
+        use wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
+        let mine = vec!["123@lid".to_owned()];
+        let participant = |id: &str| {
+            GroupParticipantInfo::builder()
+                .jid(id.parse().unwrap())
+                .build()
+        };
+        let add = GroupNotificationAction::add()
+            .participants(vec![participant("123@lid")])
+            .build();
+        let other = GroupNotificationAction::remove()
+            .participants(vec![participant("456@lid")])
+            .build();
+        let leave = GroupNotificationAction::remove()
+            .participants(vec![participant("123@lid")])
+            .build();
+        assert_eq!(own_membership_change(&add, &mine), Some(true));
+        assert_eq!(own_membership_change(&other, &mine), None);
+        assert_eq!(own_membership_change(&leave, &mine), Some(false));
+    }
+
+    #[test]
     fn only_admins_post_in_an_announcement_group() {
         assert_eq!(
-            posting_block(true, true, false),
-            Some(PostingBlock::AdminsOnly)
+            posting_state(true, true, false),
+            (true, Some(PostingBlock::AdminsOnly))
         );
-        assert_eq!(posting_block(true, true, true), None);
-        assert_eq!(posting_block(false, true, false), None);
+        assert_eq!(posting_state(true, true, true), (true, None));
+        assert_eq!(posting_state(false, true, false), (true, None));
     }
 
     #[test]
     fn a_former_member_is_told_so_before_anything_about_admins() {
         assert_eq!(
-            posting_block(true, false, false),
-            Some(PostingBlock::NotMember)
+            posting_state(true, false, false),
+            (true, Some(PostingBlock::NotMember))
         );
         assert_eq!(
-            posting_block(false, false, false),
-            Some(PostingBlock::NotMember)
+            posting_state(false, false, false),
+            (true, Some(PostingBlock::NotMember))
         );
+    }
+
+    #[test]
+    fn channel_admins_post_and_followers_are_blocked() {
+        assert_eq!(
+            channel_posting_state(Some(NewsletterRole::Owner)),
+            (true, None)
+        );
+        assert_eq!(
+            channel_posting_state(Some(NewsletterRole::Admin)),
+            (true, None)
+        );
+        assert_eq!(
+            channel_posting_state(Some(NewsletterRole::Subscriber)),
+            (true, Some(PostingBlock::ChannelFollower))
+        );
+        assert_eq!(
+            channel_posting_state(Some(NewsletterRole::Guest)),
+            (true, Some(PostingBlock::ChannelFollower))
+        );
+        assert_eq!(
+            channel_posting_state(None),
+            (true, Some(PostingBlock::ChannelFollower))
+        );
+    }
+
+    #[test]
+    fn unconfirmed_posting_permission_stays_unknown() {
+        assert_eq!(unknown_posting_state(), (false, None));
     }
 
     #[test]
@@ -778,6 +1165,15 @@ mod local_roster_tests {
             .unwrap();
         assert_eq!(roster.members.len(), 1);
         assert_eq!(roster.members[0].jid, member.to_string());
+        assert!(!roster.posting_known);
+        assert_eq!(roster.posting_blocked, None);
+        let channel = client
+            .cached_group_roster("120363000000000002@newsletter".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!channel.posting_known);
+        assert_eq!(channel.posting_blocked, None);
         let missing = client
             .cached_group_roster("999001@g.us".into())
             .await

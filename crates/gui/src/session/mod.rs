@@ -115,6 +115,7 @@ pub struct StorageUsage {
 /// file — how big the picture is, what its thumbnail looks like — is worked
 /// out where the bytes end up, which is the daemon.
 pub struct Attachment {
+    pub document: Option<crate::platform::picker::Document>,
     pub bytes: Vec<u8>,
     pub kind: velo_core::OutgoingMedia,
     pub mime_type: String,
@@ -161,11 +162,21 @@ pub enum FromDaemon {
     Plugins(Vec<velo_core::PluginSurface>),
     /// Somebody asked for a front end to come forward.
     ShowWindow,
+    /// A WhatsApp invite link handed over by a second launch.
+    OpenLink(String),
     /// A notification for this chat was clicked.
     OpenChat(String),
     /// Somebody asked for the front end to go away — the tray's Hide, or
     /// its icon clicked while this window is up.
     HideWindow,
+    /// The daemon is ending, and the front end is meant to end with it: the
+    /// tray's Quit rather than its Hide.
+    ///
+    /// The window leaves exactly as it does for [`FromDaemon::HideWindow`],
+    /// because on a desktop leaving *is* the process ending. What differs is
+    /// what happens behind it: nothing restarts, so this is not the moment to
+    /// reconnect.
+    Quit,
     /// This connection is over, and why — in terms the screen can draw
     /// rather than one line of prose for three different endings.
     Ended(Fault),
@@ -297,6 +308,10 @@ impl From<&velo_ipc::ProtocolError> for Failure {
     }
 }
 
+/// Only the most recent (attempt, plaintext extent) matters. Never queue
+/// an event per block when a window is minimized or busy.
+pub(crate) type ByteSender = tokio::sync::watch::Sender<(u32, u64)>;
+
 /// What to do when a request comes back, by the id it was sent under.
 ///
 /// The daemon answers everything under the id it was asked with, so this is
@@ -307,15 +322,24 @@ enum Awaiting {
     Account(oneshot::Sender<Result<velo_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
-    Download(oneshot::Sender<Result<std::sync::Arc<Vec<u8>>, Failure>>),
+    Download(
+        oneshot::Sender<Result<std::sync::Arc<Vec<u8>>, Failure>>,
+        Option<ByteSender>,
+    ),
     /// What this account occupies on disk, for the Storage pane.
     Storage(oneshot::Sender<StorageUsage>),
     CallHistory(oneshot::Sender<Result<Vec<velo_core::CallHistoryEntry>, String>>),
     SearchResults(oneshot::Sender<Result<Vec<(String, velo_core::ChatMessage)>, String>>),
     ChatActed(oneshot::Sender<Result<(), String>>),
+    GroupResult(oneshot::Sender<Result<velo_core::GroupReply, String>>),
     Contacts(oneshot::Sender<Result<Vec<velo_ipc::ContactSummary>, String>>),
     MessageInfo(oneshot::Sender<Result<velo_core::MessageInfo, String>>),
+    Channels(oneshot::Sender<Result<Vec<velo_ipc::ChannelInfo>, String>>),
+    Channel(oneshot::Sender<Result<velo_ipc::ChannelInfo, String>>),
     ChatFound(oneshot::Sender<Result<Option<String>, String>>),
+    GroupInvitePreview(oneshot::Sender<Result<velo_ipc::GroupInvitePreview, String>>),
+    ChannelInvitePreview(oneshot::Sender<Result<velo_ipc::ChannelInvitePreview, String>>),
+    InviteJoined(oneshot::Sender<Result<velo_ipc::JoinedInvite, String>>),
     PinnedMessageContext(oneshot::Sender<Result<Vec<velo_core::ChatMessage>, String>>),
     FileMatches(oneshot::Sender<Result<Vec<velo_ipc::FileMatch>, String>>),
     /// The scheduled messages, after an add, a cancel or a listing.
@@ -391,15 +415,21 @@ impl Awaiting {
         match self {
             Self::Account(tx) => tx.is_closed(),
             Self::Mutation(tx) => tx.is_closed(),
-            Self::Download(tx) => tx.is_closed(),
+            Self::Download(tx, _) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
             Self::CallHistory(tx) => tx.is_closed(),
             Self::SearchResults(tx) => tx.is_closed(),
             Self::ChatActed(tx) => tx.is_closed(),
+            Self::GroupResult(tx) => tx.is_closed(),
             Self::Contacts(tx) => tx.is_closed(),
             Self::MessageInfo(tx) => tx.is_closed(),
+            Self::Channels(tx) => tx.is_closed(),
+            Self::Channel(tx) => tx.is_closed(),
             Self::ChatFound(tx) => tx.is_closed(),
+            Self::GroupInvitePreview(tx) => tx.is_closed(),
+            Self::ChannelInvitePreview(tx) => tx.is_closed(),
+            Self::InviteJoined(tx) => tx.is_closed(),
             Self::PinnedMessageContext(tx) => tx.is_closed(),
             Self::FileMatches(tx) => tx.is_closed(),
             Self::Scheduled(tx) => tx.is_closed(),
@@ -442,6 +472,9 @@ impl Awaiting {
             Self::SearchResults(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
             }
+            Self::GroupResult(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
             Self::ChatActed(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
             }
@@ -451,10 +484,25 @@ impl Awaiting {
             Self::MessageInfo(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
             }
+            Self::Channels(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
+            Self::Channel(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
             Self::Scheduled(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
             }
             Self::ChatFound(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
+            Self::GroupInvitePreview(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
+            Self::ChannelInvitePreview(tx) => {
+                let _ = tx.send(Err(detail.to_string()));
+            }
+            Self::InviteJoined(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
             }
             Self::PinnedMessageContext(tx) => {
@@ -472,7 +520,7 @@ impl Awaiting {
             // The only caller that reads more than the sentence: whether
             // asking again could work decides what the person is told to do
             // about it. See [`Failure`].
-            Self::Download(tx) => {
+            Self::Download(tx, _) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             // Dropping the sender is the failure: the pane it feeds shows
@@ -787,6 +835,7 @@ struct Conn {
     /// at the same time.
     wire: Wire,
     pending: Pending,
+    copying: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     /// Keeps the wire in the order the person acted in. See [`Outbox`].
     outbox: Sending,
     /// Shared, because an id correlates an answer for the whole connection:
@@ -1015,6 +1064,7 @@ impl Session {
                     account,
                     wire: Wire::new(link),
                     pending: Pending::default(),
+                    copying: Default::default(),
                     outbox: Sending::default(),
                     next_id: Arc::new(AtomicU64::new(1)),
                     media,
@@ -1153,6 +1203,7 @@ impl SessionHandle {
         text: &str,
         local_id: String,
         quoted: Option<QuotedMessage>,
+        mentions: velo_core::OutgoingMentions,
     ) {
         self.ask(
             ClientRequest::SendText(Box::new(SendText {
@@ -1160,6 +1211,7 @@ impl SessionHandle {
                 text: text.to_string(),
                 local_id: Some(local_id.clone()),
                 quoted,
+                mentions,
             })),
             Awaiting::Send {
                 chat_jid: jid.to_string(),
@@ -1196,16 +1248,23 @@ impl SessionHandle {
         local_id: String,
         quoted: Option<QuotedMessage>,
     ) {
-        self.send_staged(jid, local_id, audio, "the recording", |upload, local_id| {
-            ClientRequest::SendAudio(Box::new(SendAudio {
-                jid: jid.to_string(),
-                upload,
-                duration_secs,
-                waveform,
-                local_id: Some(local_id),
-                quoted,
-            }))
-        });
+        self.send_staged(
+            jid,
+            local_id,
+            audio,
+            None,
+            "the recording",
+            |upload, local_id| {
+                ClientRequest::SendAudio(Box::new(SendAudio {
+                    jid: jid.to_string(),
+                    upload,
+                    duration_secs,
+                    waveform,
+                    local_id: Some(local_id),
+                    quoted,
+                }))
+            },
+        );
     }
 
     /// Send a file somebody picked, staged the way a recording is.
@@ -1221,15 +1280,17 @@ impl SessionHandle {
         file: Attachment,
         local_id: String,
         quoted: Option<QuotedMessage>,
+        progress: Option<ByteSender>,
     ) {
         let Attachment {
+            document,
             bytes,
             kind,
             mime_type,
             file_name,
             caption,
         } = file;
-        self.send_staged(jid, local_id, bytes, "that file", |upload, local_id| {
+        let request = |upload, local_id| {
             ClientRequest::SendMedia(Box::new(SendMedia {
                 jid: jid.to_string(),
                 upload,
@@ -1240,7 +1301,55 @@ impl SessionHandle {
                 local_id: Some(local_id),
                 quoted,
             }))
+        };
+        let Some(source) = document else {
+            return self.send_staged(jid, local_id, bytes, progress, "that file", request);
+        };
+        // Large copies run outside the ordered outbox so text stays responsive.
+        // Serialize cancellation with handing the completed key to the daemon.
+        let conn = self.conn.clone();
+        let upload = velo_ipc::account_staged_key(conn.account, &sanitize(&local_id));
+        let frame = request(upload.clone(), local_id.clone());
+        let id = self.reserve(Awaiting::Send {
+            chat_jid: jid.to_owned(),
+            local_id: local_id.clone(),
+            staged: Some(upload.clone()),
         });
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        conn.copying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(local_id.clone(), cancel.clone());
+        self.conn.media.stage_document(
+            &upload.clone(),
+            source,
+            progress,
+            cancel.clone(),
+            Box::new(move |result| {
+                let mut copying = conn.copying.lock().unwrap_or_else(|e| e.into_inner());
+                copying.remove(&local_id);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    conn.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    conn.media.discard(&upload);
+                    let _ = conn.events.try_send(FromDaemon::Session(Box::new(
+                        UiEvent::UploadChanged {
+                            local_id,
+                            phase: velo_core::UploadPhase::Cancelled,
+                        },
+                    )));
+                } else {
+                    match result {
+                        Ok(()) => deliver(&conn, id, frame, Delivery::Ordinary),
+                        Err(e) => {
+                            fail_reserved(&conn, id, format!("Could not stage document: {e}"))
+                        }
+                    }
+                }
+            }),
+        );
     }
 
     /// Send a request whose payload goes through the media cache.
@@ -1256,6 +1365,7 @@ impl SessionHandle {
         jid: &str,
         local_id: String,
         payload: Vec<u8>,
+        progress: Option<ByteSender>,
         what: &'static str,
         request: impl FnOnce(String, String) -> ClientRequest,
     ) {
@@ -1326,9 +1436,10 @@ impl SessionHandle {
         // The callback outlives this borrow, so it takes the connection
         // with it. One clone rather than five, and no picture: see [`Conn`].
         let conn = self.conn.clone();
-        self.conn.media.stage_then(
+        self.conn.media.stage_observed(
             &upload,
             payload,
+            progress,
             Box::new(move |staged| match staged {
                 Ok(()) => deliver(&conn, id, request, Delivery::Staged(ticket)),
                 Err(e) => {
@@ -1355,6 +1466,16 @@ impl SessionHandle {
     }
 
     pub fn cancel_upload(&self, local_id: String) {
+        if let Some(cancel) = self
+            .conn
+            .copying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&local_id)
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         self.tell(ClientRequest::CancelUpload { local_id });
     }
 
@@ -1867,6 +1988,26 @@ impl SessionHandle {
         rx
     }
 
+    pub fn group_command(
+        &self,
+        jid: String,
+        actor: String,
+        command: velo_core::GroupCommand,
+    ) -> oneshot::Receiver<Result<velo_core::GroupReply, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ChatAction {
+                jid,
+                action: velo_ipc::ChatAction::Group {
+                    actor,
+                    command: Box::new(command),
+                },
+            },
+            Awaiting::GroupResult(tx),
+        );
+        rx
+    }
+
     /// Pin, mute, archive, mark unread, clear or delete a conversation.
     pub fn chat_action(
         &self,
@@ -1902,6 +2043,58 @@ impl SessionHandle {
         rx
     }
 
+    /// The group behind an invite code, without joining it.
+    pub fn preview_group_invite(
+        &self,
+        invite_code: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::GroupInvitePreview, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::PreviewGroupInvite { invite_code },
+            Awaiting::GroupInvitePreview(tx),
+        );
+        rx
+    }
+
+    /// The channel behind an invite code, without following it.
+    pub fn preview_channel_invite(
+        &self,
+        invite_code: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::ChannelInvitePreview, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::PreviewChannelInvite { invite_code },
+            Awaiting::ChannelInvitePreview(tx),
+        );
+        rx
+    }
+
+    /// Join the group behind an invite code.
+    pub fn join_group_invite(
+        &self,
+        invite_code: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::JoinedInvite, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::JoinGroupInvite { invite_code },
+            Awaiting::InviteJoined(tx),
+        );
+        rx
+    }
+
+    /// Follow a channel from its invite preview.
+    pub fn join_channel_invite(
+        &self,
+        channel_jid: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::JoinedInvite, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::JoinChannelInvite { channel_jid },
+            Awaiting::InviteJoined(tx),
+        );
+        rx
+    }
+
     /// The phone number behind `jid`, digits only, where this account knows it.
     pub fn resolve_phone(&self, jid: String) -> oneshot::Receiver<Result<Option<String>, String>> {
         let (tx, rx) = oneshot::channel();
@@ -1922,6 +2115,49 @@ impl SessionHandle {
                 message_id,
             }),
             Awaiting::MessageInfo(tx),
+        );
+        rx
+    }
+
+    /// Channels this account already follows.
+    pub fn list_channels(&self) -> oneshot::Receiver<Result<Vec<velo_ipc::ChannelInfo>, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::ListChannels, Awaiting::Channels(tx));
+        rx
+    }
+
+    /// One channel's name, description and subscriber count.
+    pub fn get_channel_info(
+        &self,
+        channel_jid: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::ChannelInfo, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::GetChannelInfo(velo_ipc::ChannelRef { channel_jid }),
+            Awaiting::Channel(tx),
+        );
+        rx
+    }
+
+    /// Follow a channel by JID.
+    pub fn join_channel(
+        &self,
+        channel_jid: String,
+    ) -> oneshot::Receiver<Result<velo_ipc::ChannelInfo, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::JoinChannel(velo_ipc::ChannelRef { channel_jid }),
+            Awaiting::Channel(tx),
+        );
+        rx
+    }
+
+    /// Unfollow a channel by JID.
+    pub fn leave_channel(&self, channel_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LeaveChannel(velo_ipc::ChannelRef { channel_jid }),
+            Awaiting::Mutation(tx),
         );
         rx
     }
@@ -2132,12 +2368,21 @@ impl SessionHandle {
         &self,
         media: DownloadableMedia,
     ) -> oneshot::Receiver<Result<std::sync::Arc<Vec<u8>>, Failure>> {
+        self.download_with_progress(media, None)
+    }
+
+    pub(crate) fn download_with_progress(
+        &self,
+        media: DownloadableMedia,
+        progress: Option<ByteSender>,
+    ) -> oneshot::Receiver<Result<std::sync::Arc<Vec<u8>>, Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
             ClientRequest::Download(Download {
                 media: Box::new(media),
+                report_progress: progress.is_some(),
             }),
-            Awaiting::Download(tx),
+            Awaiting::Download(tx, progress),
         );
         rx
     }

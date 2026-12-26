@@ -17,6 +17,7 @@ members = [
     "crates/plugin-sdk",
     "crates/session",
     "crates/setup",
+    "crates/speech",
     "crates/video",
     "crates/wire",
 ]
@@ -29,7 +30,7 @@ exclude = ["examples"]
 resolver = "3"
 
 [workspace.package]
-version = "1.5.2"
+version = "1.7.2"
 edition = "2024"
 # Keep the workspace compiler floor aligned with rust-toolchain.toml and CI.
 rust-version = "1.100.0"
@@ -93,6 +94,7 @@ velo-platform = { path = "crates/platform" }
 velo-plugin-abi = { path = "crates/plugin-abi" }
 velo-plugin-host = { path = "crates/plugin-host" }
 velo-session = { path = "crates/session" }
+velo-speech = { path = "crates/speech" }
 velo-video = { path = "crates/video" }
 velo-wire = { path = "crates/wire" }
 portable-atomic = { version = "1.15.0", default-features = false, features = ["fallback"] }
@@ -115,6 +117,10 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", branch = "m
 whatsapp-rust-sqlite-storage = { git = "https://github.com/oxidezap/whatsapp-rust", branch = "main", default-features = false }
 
 [patch.crates-io]
+# Local Apache-2.0 D3D11 extension. See vendor/gpui-fast-windows/LOCAL_CHANGES.md.
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+# Right-to-left paragraphs. See vendor/gpui-fast/LOCAL_CHANGES.md.
+gpui-fast = { path = "vendor/gpui-fast" }
 # Validate immutable phone metadata during the build, not the first label.
 # See vendor/phonenumber/LOCAL_CHANGES.md.
 phonenumber = { path = "vendor/phonenumber" }

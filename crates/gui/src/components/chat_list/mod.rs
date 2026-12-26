@@ -20,8 +20,8 @@ use crate::app::{
     ChatFilter, ChatListCache, Destination, SelectDown, SelectUp, ToggleSelectedCommunity,
     WhatsAppApp,
 };
-use crate::components::parts;
 use crate::components::{EmptyState, render_chat_item};
+use crate::components::{command_button::CommandButton, parts};
 use crate::responsive::ResponsiveLayout;
 use crate::theme::Metrics;
 
@@ -42,6 +42,7 @@ pub struct ChatListProps<'a> {
     /// list means.
     pub is_searching: bool,
     pub search_input: Option<&'a Entity<InputState>>,
+    pub channel_follow: Option<&'a Entity<InputState>>,
     pub media: Option<Arc<dyn crate::session::MediaCache>>,
     /// Messages from every chat that match the search, when one is running.
     pub message_hits: Vec<crate::app::global_search::GlobalHit>,
@@ -118,12 +119,8 @@ pub fn render_chat_list(
         .flex()
         .flex_col()
         .h_full()
-        .bg(cx.theme().sidebar)
-        // The boundary belongs to one side of it; the chat pane does not draw
-        // its own.
-        .when(!layout.is_mobile(), |el| {
-            el.border_r_1().border_color(cx.theme().border)
-        })
+        .bg(crate::theme::material::panel(cx, cx.theme().sidebar))
+        // The invisible trailing resize handle remains in views/chat.
         .child(render_title_bar(
             props.destination,
             entity.clone(),
@@ -136,6 +133,29 @@ pub fn render_chat_list(
                 .cloned()
                 .map(|input| render_search(input, metrics, cx)),
         )
+        .when(props.destination == Destination::Channels, |el| {
+            el.children(props.channel_follow.cloned().map(|input| {
+                let follow = entity.clone();
+                div()
+                    .flex_shrink_0()
+                    .px(metrics.space_lg())
+                    .pb(metrics.space_md())
+                    .flex()
+                    .gap(metrics.space_sm())
+                    .child(div().flex_1().child(Input::new(&input).rounded_full()))
+                    .child(
+                        Button::new("channel-follow")
+                            .outline()
+                            .small()
+                            .label(crate::tr!(FollowChannel))
+                            .tab_stop(true)
+                            .on_click(move |_, _window, cx| {
+                                let jid = input.read(cx).value().to_string();
+                                follow.update(cx, |app, cx| app.follow_channel(jid, cx));
+                            }),
+                    )
+            }))
+        })
         .when(props.destination == Destination::Chats, |el| {
             el.child(render_filters(
                 props.filter,
@@ -193,29 +213,52 @@ fn render_title_bar(
         .child(
             div()
                 .flex()
-                .gap(metrics.space_xxs())
+                .gap(metrics.space_sm())
                 .child(
                     // Filled, like WhatsApp's own: starting a conversation is
                     // the list's main action, not one tool among several.
                     Button::new("new-chat")
-                        .icon(IconName::Plus)
+                        .accessibility_label(crate::tr!(StartNewConversation))
                         .primary()
-                        .small()
-                        .tooltip("New chat (Ctrl+N)")
+                        .rounded_full()
+                        .tooltip(format!(
+                            "{} ({})",
+                            crate::tr!(StartNewConversation),
+                            if cfg!(target_os = "macos") {
+                                "⌘N"
+                            } else {
+                                "Ctrl N"
+                            }
+                        ))
                         .cursor_pointer()
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(crate::app::forward::NewChat), cx);
+                        })
+                        .map(|button| CommandButton {
+                            id: "new-chat-press",
+                            primary: true,
+                            button,
+                            icon: Icon::new(IconName::Plus),
+                            frame: metrics.icon_button(),
+                            enabled: true,
                         }),
                 )
                 .child(
                     Button::new("open-settings")
-                        .icon(IconName::Settings)
+                        .accessibility_label(crate::tr!(Settings))
                         .ghost()
-                        .small()
                         .tooltip(crate::tr!(Settings))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             settings_entity.update(cx, |app, cx| app.open_settings(window, cx));
+                        })
+                        .map(|button| CommandButton {
+                            id: "settings-press",
+                            primary: false,
+                            button,
+                            icon: Icon::new(IconName::Settings),
+                            frame: metrics.icon_button(),
+                            enabled: true,
                         }),
                 ),
         )
@@ -235,14 +278,14 @@ fn render_search(
             // strip it, which left a search box that looked like a label until
             // the caret appeared in it.
             Input::new(&input)
+                .rounded_full()
                 .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground))
                 .suffix(
                     div()
                         .mr(metrics.space_md())
                         .px(metrics.space_xs())
-                        .rounded(metrics.radius_sm())
-                        .border_1()
-                        .border_color(cx.theme().border)
+                        .rounded(metrics.radius_md())
+                        .bg(cx.theme().muted_foreground.opacity(0.09))
                         .font_features(crate::components::parts::tabular())
                         .text_size(metrics.text_meta())
                         .text_color(parts::faint(cx))
@@ -368,7 +411,7 @@ fn render_empty(
         EmptyState::new(match props.filter {
             ChatFilter::Unread => crate::tr!(NothingUnread),
             ChatFilter::Groups => crate::tr!(NoGroups),
-            ChatFilter::Personal => "No personal chats",
+            ChatFilter::Personal => crate::tr!(NoPersonalChats),
             ChatFilter::Archived => crate::tr!(NoArchivedChats),
             ChatFilter::All => crate::tr!(NoChats),
         })

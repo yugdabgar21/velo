@@ -10,6 +10,7 @@
 //! Anchored at the bottom, because a conversation is read from its end: that
 //! is also what opens a chat on its newest message rather than its oldest.
 
+use crate::theme::liquid_glass::{self, Surface};
 use std::sync::Arc;
 
 use gpui::{
@@ -64,15 +65,30 @@ pub fn render_message_list(
     is_group: bool,
     is_own_number: bool,
     layout: ResponsiveLayout,
+    underlap: gpui::Pixels,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
     let theme = cx.product();
     // The chat's wallpaper, as a layer under everything the list draws.
     let wallpaper = || {
+        if liquid_glass::active(cx) {
+            // The same scene spans both the header and timeline.
+            return div().absolute().inset_0();
+        }
+        // Classic can share the window backdrop. Explicit artwork keeps its
+        // original paint, and Plain always opts out of transparency.
+        if crate::theme::material::native_enabled(cx)
+            && theme.wallpaper == crate::theme::wallpaper::Wallpaper::Classic
+        {
+            return div()
+                .absolute()
+                .inset_0()
+                .bg(theme.hsla(theme.palette.background).opacity(0.025));
+        }
         theme
             .wallpaper
-            .paint(&theme.palette, theme.preset.is_dark())
+            .paint(&theme.palette, theme.preset)
             .absolute()
             .inset_0()
     };
@@ -92,11 +108,35 @@ pub fn render_message_list(
             .p(metrics.space_xxxl())
             .relative()
             .child(wallpaper())
-            .child(
-                EmptyState::new(crate::tr!(NoMessagesYet))
-                    .icon(ProductIcon::MessageSquare)
-                    .description(crate::tr!(SaySomethingToStartThisConversation)),
+            .when(
+                !liquid_glass::active(cx) && theme.wallpaper.image().is_some(),
+                |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(cx.theme().background.opacity(0.86)),
+                    )
+                },
             )
+            .child({
+                let empty = EmptyState::new(crate::tr!(NoMessagesYet))
+                    .icon(ProductIcon::MessageSquare)
+                    .description(crate::tr!(SaySomethingToStartThisConversation));
+                if liquid_glass::active(cx) {
+                    liquid_glass::glass_panel(
+                        div()
+                            .rounded(metrics.radius_xl())
+                            .p(metrics.space_xl())
+                            .child(empty),
+                        Surface::Popover,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    empty.into_any_element()
+                }
+            })
             .into_any_element();
     }
 
@@ -127,22 +167,25 @@ pub fn render_message_list(
                 return;
             }
             let viewport = media_state.viewport_bounds();
-            let mut visible: Vec<String> = std::mem::take(&mut *painted_media.borrow_mut())
-                .into_iter()
-                .filter(|(_, bounds): &(String, gpui::Bounds<gpui::Pixels>)| {
-                    bounds.bottom() > viewport.top()
-                        && bounds.top() < viewport.bottom()
-                        && bounds.right() > viewport.left()
-                        && bounds.left() < viewport.right()
-                })
-                .map(|(id, _)| id)
-                .collect();
+            let mut visible: Vec<(usize, String)> =
+                std::mem::take(&mut *painted_media.borrow_mut())
+                    .into_iter()
+                    .filter(
+                        |(_, bounds): &((usize, String), gpui::Bounds<gpui::Pixels>)| {
+                            bounds.bottom() > viewport.top()
+                                && bounds.top() < viewport.bottom()
+                                && bounds.right() > viewport.left()
+                                && bounds.left() < viewport.right()
+                        },
+                    )
+                    .map(|(id, _)| id)
+                    .collect();
             visible.sort();
             visible.dedup();
             let entity = media_entity.clone();
             let jid = media_chat.to_string();
             cx.defer(move |cx| {
-                entity.update(cx, |app, cx| app.note_visible_media(jid, visible, cx))
+                entity.update(cx, |app, cx| app.note_visible_media_at(jid, visible, cx))
             });
         })
         .child(
@@ -166,7 +209,7 @@ pub fn render_message_list(
                     Some(TimelineItem::Message { ix, .. }) => messages
                         .get(*ix)
                         .filter(|message| entity.read(cx).has_deferred_media_reference(message))
-                        .map(|message| message.id.clone()),
+                        .map(|message| (*ix, message.id.clone())),
                     _ => None,
                 };
                 div()
@@ -197,7 +240,8 @@ pub fn render_message_list(
                     .into_any_element()
             })
             .size_full()
-            .py(layout.conversation_gap()),
+            .pt(layout.conversation_gap())
+            .pb(layout.conversation_gap() + underlap),
         )
         // A conversation scrolls as much as the sidebar does and said so with
         // nothing: how far back a reader is in a history that keeps growing
@@ -211,7 +255,54 @@ pub fn render_message_list(
         // edge comes from the list reaching that edge, which is why the gutter
         // is on the rows.
         .child(div().absolute().inset_0().child(Scrollbar::vertical(state)))
+        .when(!cx.reduce_motion() && cache.items.len() > 8, |el| {
+            el.when_some(sticky_date_label(&cache, state), |el, label| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(metrics.space_sm())
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(metrics.space_lg())
+                                .py(metrics.space_xs())
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .font_features(crate::components::parts::tabular())
+                                .text_size(metrics.text_micro())
+                                .text_color(parts::subtle(cx))
+                                .map(|el| liquid_glass::glass_panel(el, Surface::Date, cx))
+                                .child(label),
+                        ),
+                )
+            })
+        })
         .into_any_element()
+}
+
+fn sticky_date_label(cache: &MessageListCache, state: &gpui::ListState) -> Option<String> {
+    let top = state.logical_scroll_top().item_ix;
+    if top == 0 {
+        return None;
+    }
+    let mut stamp = None;
+    for item in cache.items.iter().take(top.saturating_add(1)) {
+        match item {
+            TimelineItem::DateDivider(at) => stamp = Some(*at),
+            TimelineItem::Message { ix, .. } => {
+                if let Some(message) = cache.messages.get(*ix) {
+                    stamp = Some(message.timestamp);
+                }
+            }
+            _ => {}
+        }
+    }
+    stamp.map(|at| format_date_divider(&at))
 }
 
 /// One row, whatever kind it is.
@@ -242,6 +333,9 @@ fn render_row(
 
     match item {
         TimelineItem::DateDivider(at) => render_date_divider(*at, metrics, cx).into_any_element(),
+        TimelineItem::UnreadDivider { count } => {
+            render_unread_divider(*count, metrics, cx).into_any_element()
+        }
         TimelineItem::Typing(summary) => {
             render_typing(summary, is_group, metrics, cx).into_any_element()
         }
@@ -252,7 +346,11 @@ fn render_row(
             .py(metrics.space_md())
             .child(render_encryption_notice(metrics, cx))
             .into_any_element(),
-        TimelineItem::Message { ix, starts_run } => {
+        TimelineItem::Message {
+            ix,
+            starts_run,
+            ends_run,
+        } => {
             // `ids` is built from these same messages and indexed the same
             // way, so the two are asked for together: a row that cannot find
             // one cannot find the other either.
@@ -262,6 +360,28 @@ fn render_row(
                 return div().into_any_element();
             };
             let message_id = &msg.id;
+            // The media check comes first: `current` clones the settings, which
+            // is too much for every text row of every frame.
+            if let Some(media) = msg.media.as_ref()
+                && !msg.is_from_me
+                && !msg.revoked
+                && chat_jid != velo_core::STATUS_BROADCAST_JID
+                && let labs = crate::labs::current()
+                && labs.auto_download.includes(&media.media_type)
+                && !labs.is_hidden(chat_jid)
+                && entity
+                    .read(cx)
+                    .needs_auto_download(chat_jid, msg, media, labs.auto_download)
+            {
+                let entity = entity.clone();
+                let chat = chat_jid.to_string();
+                let id = message_id.clone();
+                cx.defer(move |cx| {
+                    entity.update(cx, |app, cx| {
+                        app.maybe_auto_download_message(chat, id, true, cx)
+                    });
+                });
+            }
             if crate::platform::channel_preview::AUTOMATIC
                 && !entity.read(cx).awaiting_cached_media(chat_jid, msg)
                 && chat_jid.ends_with("@newsletter")
@@ -312,6 +432,7 @@ fn render_row(
                 total_secs: app.audio_total_secs(),
             });
             let props = BubbleProps {
+                reaction_at: app.reaction_arrivals.start(chat_jid, message_id),
                 pinned: app.selected_chat_data().is_some_and(|chat| {
                     chat.pinned_messages.iter().any(|(id, _, expires)| {
                         id == message_id && *expires > wacore::time::now_millis()
@@ -331,6 +452,7 @@ fn render_row(
                     .as_ref()
                     .is_some_and(|quote| quote.sender == "Me" || app.is_own_number(&quote.sender)),
                 starts_run: *starts_run,
+                ends_run: *ends_run,
                 video_player_state: app.video_player_state(message_id),
                 video_frame: app.video_current_frame(message_id),
                 decoded_image,
@@ -352,11 +474,21 @@ fn render_row(
                     .iter()
                     .any(|(chat, id)| chat == chat_jid && id == message_id),
                 is_preparing: app.is_audio_preparing(message_id),
+                reaction_names: msg
+                    .reactions
+                    .values()
+                    .flatten()
+                    .filter_map(|jid| {
+                        app.reaction_sender_label(jid)
+                            .map(|name| (jid.clone(), name))
+                    })
+                    .collect(),
             };
 
             let bubble = render_message_bubble(props, entity.clone(), layout, cx);
-            let bubble = if let Some(controls) =
-                app.upload_controls(chat_jid, message_id, entity.clone(), cx)
+            let bubble = if let Some(controls) = app
+                .upload_controls(chat_jid, message_id, entity.clone(), cx)
+                .or_else(|| app.download_controls(chat_jid, message_id, entity.clone(), false, cx))
             {
                 div()
                     .w_full()
@@ -366,20 +498,50 @@ fn render_row(
             } else {
                 bubble.into_any_element()
             };
-            // A message that has just arrived rises into place; anything
-            // older is drawn still, so scrolling never replays it.
-            if crate::motion::is_fresh(msg.timestamp) {
-                crate::motion::rise_in(
+            if !cx.reduce_motion()
+                && let Some(at) = app.arrivals.start(chat_jid, message_id)
+            {
+                crate::motion::message_in(
                     div().w_full().child(bubble),
                     gpui::ElementId::Name(format!("arrive-{message_id}").into()),
+                    at,
+                    msg.is_from_me,
                     metrics.space_lg(),
                 )
-                .into_any_element()
             } else {
                 bubble.into_any_element()
             }
         }
     }
+}
+
+/// Where this opening's unread messages begin.
+fn render_unread_divider(count: u32, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
+    let label = if count == 1 {
+        crate::tr!(OneUnreadMessage).to_string()
+    } else {
+        crate::tr!(unread_messages, count)
+    };
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .py(metrics.space_md())
+        .child(
+            div()
+                .px(metrics.space_lg())
+                .py(metrics.space_xs())
+                .rounded_full()
+                .bg(cx.theme().primary.opacity(0.14))
+                .border_1()
+                .border_color(cx.theme().primary.opacity(0.28))
+                .font_features(crate::components::parts::tabular())
+                .text_size(metrics.text_micro())
+                .text_color(cx.theme().primary)
+                .map(|el| liquid_glass::glass_panel(el, Surface::Date, cx))
+                .child(label),
+        )
 }
 
 /// A day's heading, pinned into the flow as its own row.
@@ -407,6 +569,7 @@ fn render_date_divider(
                 .font_features(crate::components::parts::tabular())
                 .text_size(metrics.text_micro())
                 .text_color(subtle)
+                .map(|el| liquid_glass::glass_panel(el, Surface::Date, cx))
                 .child(format_date_divider(&at)),
         )
 }
@@ -494,6 +657,14 @@ fn render_typing(
                             .font_features(crate::components::parts::tabular())
                             .text_size(metrics.text_micro())
                             .text_color(subtle)
+                            .when(
+                                liquid_glass::clear(cx) || cx.product().wallpaper.image().is_some(),
+                                |el| {
+                                    el.bg(cx.theme().secondary)
+                                        .rounded(metrics.radius_md())
+                                        .px(metrics.space_sm())
+                                },
+                            )
                             .child(label),
                     )
                 })
@@ -507,8 +678,29 @@ fn render_typing(
                         .rounded(metrics.radius_lg())
                         .rounded_bl(metrics.radius_bubble_tail())
                         .bg(cx.product().hsla(cx.product().palette.message_received))
-                        .children((0..3).map(move |_| {
-                            div().size(metrics.space_sm()).rounded_full().bg(dot_colour)
+                        .children((0..3).map(move |i| {
+                            use gpui::AnimationExt as _;
+                            let dot = div().size(metrics.space_sm()).rounded_full().bg(dot_colour);
+                            if cx.reduce_motion()
+                                || !crate::motion::continuous(crate::motion::level())
+                            {
+                                return dot.into_any_element();
+                            }
+                            dot.relative()
+                                .with_animation(
+                                    ("typing-wave", i as usize),
+                                    gpui::Animation::new(std::time::Duration::from_millis(1050))
+                                        .repeat_synced()
+                                        .with_max_fps(30.),
+                                    move |dot, t| {
+                                        let lift = ((t - i as f32 * 0.14) * std::f32::consts::TAU)
+                                            .sin()
+                                            .max(0.);
+                                        dot.top(-metrics.space_xs() * lift)
+                                            .opacity(0.58 + 0.42 * lift)
+                                    },
+                                )
+                                .into_any_element()
                         })),
                 ),
         )

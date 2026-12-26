@@ -502,14 +502,17 @@ impl WhatsAppApp {
             // it with the first message; until then the window holds it so
             // there is somewhere to type.
             let mut chat = Chat::new(jid.clone());
-            chat.name =
-                name.unwrap_or_else(|| format!("+{}", jid.split('@').next().unwrap_or_default()));
+            // A privacy ID is not a number, so it is never written as one.
+            chat.name = name
+                .or_else(|| crate::views::contact_info::describe_address(&jid).0)
+                .unwrap_or_else(|| crate::tr!(UnknownContact).into());
             self.chats.insert(0, Arc::new(chat));
             self.invalidate_chat_cache();
             self.unwritten_chat = Some(jid.clone());
         }
         // Over a group's details panel the person's chat is what was asked
         // for; the panel was the group's.
+        self.group_panel = None;
         self.contact_info_open = false;
         self.select_chat(jid, ChatOpen::ToCompose, window, cx);
     }
@@ -633,9 +636,10 @@ impl WhatsAppApp {
     /// list already orders them.
     fn forward_candidates(&self, query: &str) -> Vec<Arc<Chat>> {
         let query = query.trim().to_lowercase();
+        let labs = crate::labs::current();
         self.chats
             .iter()
-            .filter(|chat| !chat.is_status)
+            .filter(|chat| !chat.is_status && !labs.is_hidden(&chat.jid))
             .filter(|chat| {
                 query.is_empty()
                     || chat.name.to_lowercase().contains(&query)
