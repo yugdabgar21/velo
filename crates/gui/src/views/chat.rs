@@ -503,6 +503,7 @@ pub fn render_connected_view(
                             .and_then(|chat| app.channel_info(&chat.jid))
                             .map(|info| info.subscriber_count),
                         search_bar,
+                        selection_count: app.message_selection().len(),
                         input_area,
                         can_send,
                         composer_access,
@@ -719,6 +720,7 @@ struct ChatAreaProps<'a> {
     /// Subscriber count for a channel, once the daemon has answered.
     channel_subscribers: Option<u64>,
     search_bar: Option<gpui::AnyElement>,
+    selection_count: usize,
     input_area: Option<Entity<InputAreaView>>,
     /// How many messages are scheduled here, and when the next one goes.
     scheduled: Option<(usize, i64)>,
@@ -759,6 +761,7 @@ fn render_chat_area(
         members,
         channel_subscribers,
         search_bar,
+        selection_count,
         input_area,
         can_send,
         composer_access,
@@ -821,7 +824,8 @@ fn render_chat_area(
                 let is_group = chat.is_group;
                 // Only overlap the base row. A multiline field, reply or emoji
                 // tray still takes its extra height from the timeline.
-                let floating = input_area.is_some()
+                let floating = selection_count == 0
+                    && input_area.is_some()
                     && offline_recovery.is_none()
                     && composer_access == ComposerAccess::Open;
                 let overlap = if floating && scheduled.is_none() && message_cache.is_some() {
@@ -970,7 +974,13 @@ fn render_chat_area(
                         })
                 }))
                 .map(|el| {
-                    if let Some(recovery) = offline_recovery {
+                    if selection_count > 0 {
+                        el.child(crate::app::render_selection_bar(
+                            entity.clone(),
+                            selection_count,
+                            cx,
+                        ))
+                    } else if let Some(recovery) = offline_recovery {
                         el.child(render_offline_strip(entity.clone(), recovery, metrics, cx))
                     } else {
                         match composer_access {

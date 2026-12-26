@@ -1,20 +1,15 @@
-//! Forwarding a message: pick a chat, and the stored message goes there.
-//!
-//! The daemon forwards the stored proto rather than rebuilding it, so a photo
-//! is relayed from the blob it already has instead of uploaded again. This
-//! file is only the picker: a search box over the chat list and one row per
-//! chat. A click sends; WhatsApp's own picker sends to one or many, and one
-//! is the case people use.
+//! Forward stored messages in timeline order to the chosen chats.
+//! The daemon reuses the stored proto, including any media.
 
 use super::*;
 use gpui::{AnyElement, SharedString};
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
+use gpui_component::Sizable as _;
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 
-/// Forward one message. Opens the picker; nothing is sent until a chat is
-/// chosen.
+/// Start selection with the message under the context menu.
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = message, no_json)]
 pub struct ForwardMessage {
@@ -32,6 +27,8 @@ pub(super) enum Purpose {
     Forward {
         source_jid: String,
         message_ids: Vec<String>,
+        recipients: Vec<String>,
+        note: Entity<InputState>,
     },
     NewChat,
     /// Send the chosen person's contact card to `to`.
@@ -115,38 +112,6 @@ pub(crate) fn phone_jid(query: &str) -> Option<String> {
 const SHOWN: usize = 60;
 
 impl WhatsAppApp {
-    pub(super) fn open_forward_picker(
-        &mut self,
-        jid: &str,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.forward_picker.is_some()
-            || self.delete_confirmation.is_some()
-            || self.chat_confirmation.is_some()
-        {
-            return;
-        }
-        let Some(message) = self
-            .find_chat(jid)
-            .and_then(|chat| chat.messages.iter().find(|m| m.id == id))
-        else {
-            return;
-        };
-        let preview: String = message.preview_text().chars().take(90).collect();
-        self.open_picker(
-            Purpose::Forward {
-                source_jid: jid.to_owned(),
-                message_ids: vec![id.to_owned()],
-            },
-            preview,
-            "Search chats",
-            window,
-            cx,
-        );
-    }
-
     pub(crate) fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.forward_picker.is_some()
             || self.delete_confirmation.is_some()
@@ -418,7 +383,7 @@ impl WhatsAppApp {
         cx.notify();
     }
 
-    /// The picker's answer: forward there, or open that chat.
+    /// Toggle a forwarding recipient or accept a single-choice row.
     pub(super) fn pick_chat(
         &mut self,
         target: String,
@@ -437,8 +402,15 @@ impl WhatsAppApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.forward_picker.as_ref().map(|picker| &picker.purpose) {
-            Some(Purpose::Forward { .. }) => self.forward_to(target, cx),
+        match self.forward_picker.as_mut().map(|picker| &mut picker.purpose) {
+            Some(Purpose::Forward { recipients, .. }) => {
+                if let Some(index) = recipients.iter().position(|jid| jid == &target) {
+                    recipients.remove(index);
+                } else {
+                    recipients.push(target);
+                }
+                cx.notify();
+            }
             Some(Purpose::NewChat) => {
                 self.forward_picker = None;
                 self.message_person(target, name, window, cx);
@@ -561,21 +533,24 @@ impl WhatsAppApp {
         }
     }
 
-    pub(super) fn forward_to(&mut self, target_jid: String, cx: &mut Context<Self>) {
+    fn send_forwards(&mut self, cx: &mut Context<Self>) {
         let Some(ForwardPicker {
             purpose:
                 Purpose::Forward {
                     source_jid,
                     message_ids,
+                    recipients,
+                    note,
                 },
             ..
-        }) = self.forward_picker.take()
+        }) = &self.forward_picker
         else {
             return;
         };
-        cx.notify();
-        self.message_selection.clear();
-        let Some(client) = self.client.as_ref() else {
+        if recipients.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.as_ref().filter(|_| self.is_connected()) else {
             self.notify_user(
                 "Velo is not connected yet. Try again in a moment.",
                 notices::Tone::Problem,
@@ -583,46 +558,57 @@ impl WhatsAppApp {
             );
             return;
         };
-        let name = self
-            .find_chat(&target_jid)
-            .map(|chat| chat.name.clone())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| target_jid.clone());
-        let count = message_ids.len();
-        let mut answers = Vec::with_capacity(count);
-        for message_id in message_ids {
-            answers.push(client.forward_message(
-                source_jid.clone(),
-                message_id,
-                target_jid.clone(),
-            ));
-        }
+        let client = client.handle();
+        let source = source_jid.clone();
+        let ids = message_ids.clone();
+        let targets = recipients.clone();
+        let note = note.read(cx).value().trim().to_owned();
+        // Consume the confirmation before the first request so a second click is harmless.
+        self.forward_picker = None;
+        self.cancel_selection(cx);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let mut failure = None;
-            for answer in answers {
-                match answer.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(failure_text)) => failure = Some(failure_text),
-                    Err(_) => {
-                        failure = Some(
-                            "Velo lost its connection before the message was forwarded."
-                                .to_string(),
-                        )
-                    }
+            let mut failed = 0;
+            let mut first_error = None;
+            for target in &targets {
+                let mut complete = true;
+                for id in &ids {
+                    let from = source.clone();
+                    let answer = client.forward_message(from, id.clone(), target.clone());
+                    let error = match answer.await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(error)) => error,
+                        Err(_) => "Connection lost.".into(),
+                    };
+                    failed += 1;
+                    complete = false;
+                    first_error.get_or_insert(error);
+                }
+                if complete && !note.is_empty() {
+                    client.send_message(
+                        target,
+                        &note,
+                        Self::next_local_id("local"),
+                        None,
+                        velo_core::OutgoingMentions::default(),
+                    );
                 }
             }
             let _ = entity.update(cx, |app, cx| {
-                if let Some(failure) = failure {
+                if let Some(error) = first_error {
+                    let total = ids.len() * targets.len();
                     app.notify_user(
-                        format!("Couldn't forward that message. {failure}"),
+                        format!("{failed} of {total} forwards failed. {error}"),
                         notices::Tone::Problem,
                         cx,
                     );
-                } else if count == 1 {
-                    app.notify_user(format!("Forwarded to {name}"), notices::Tone::Info, cx);
                 } else {
+                    let destination = if targets.len() == 1 {
+                        app.forward_name(&targets[0])
+                    } else {
+                        format!("{} chats", targets.len())
+                    };
                     app.notify_user(
-                        format!("Forwarded {count} messages to {name}"),
+                        format!("Forwarded to {destination}"),
                         notices::Tone::Info,
                         cx,
                     );
@@ -630,6 +616,13 @@ impl WhatsAppApp {
             });
         })
         .detach();
+    }
+
+    fn forward_name(&self, jid: &str) -> String {
+        self.find_chat(jid)
+            .map(|chat| chat_row::display_name(&chat.name, self.is_own_number(jid)))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| jid.to_owned())
     }
 
     /// The chats the picker offers for `query`, most recent first, as the
@@ -665,6 +658,46 @@ impl WhatsAppApp {
         let close = entity.clone();
         let hover = theme.list_hover;
         let avatar_size = metrics.avatar_inline();
+        let forwarding = matches!(picker.purpose, Purpose::Forward { .. });
+        let footer = match &picker.purpose {
+            Purpose::Forward {
+                recipients, note, ..
+            } if !recipients.is_empty() => {
+                let names = recipients
+                    .iter()
+                    .map(|jid| self.forward_name(jid))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let send = entity.clone();
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.space_md())
+                        .p(metrics.space_lg())
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(Input::new(note).w_full())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space_md())
+                                .child(div().flex_1().min_w_0().truncate().child(names))
+                                .child(
+                                    gpui_component::button::Button::new("forward-send")
+                                        .label(crate::tr!(Send))
+                                        .primary()
+                                        .on_click(move |_, _, cx| {
+                                            send.update(cx, |app, cx| app.send_forwards(cx));
+                                        }),
+                                ),
+                        ),
+                )
+            }
+            _ => None,
+        };
 
         // What each drawn row does, kept beside the rows in the same order so
         // Enter acts on exactly the row the highlight is on. `None` is a
@@ -677,11 +710,16 @@ impl WhatsAppApp {
             .iter()
             .map(|chat| {
                 let target = chat.jid.clone();
+                let selected = matches!(
+                    &picker.purpose,
+                    Purpose::Forward { recipients, .. } if recipients.contains(&target)
+                );
                 let entity = entity.clone();
                 let name =
                     crate::app::chat_row::display_name(&chat.name, self.is_own_number(&chat.jid));
                 div()
                     .id(SharedString::from(format!("forward-{}", chat.jid)))
+                    .when(selected, |el| el.bg(hover))
                     .w_full()
                     .flex()
                     .items_center()
@@ -694,6 +732,23 @@ impl WhatsAppApp {
                     .on_click(move |_, window, cx| {
                         let target = target.clone();
                         entity.update(cx, |app, cx| app.pick_chat(target, window, cx));
+                    })
+                    .when(forwarding, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(metrics.icon_small())
+                                .rounded(metrics.radius_sm())
+                                .border_1()
+                                .border_color(theme.muted_foreground)
+                                .when(selected, |el| {
+                                    el.bg(theme.primary).border_color(theme.primary).child(
+                                        gpui_component::Icon::new(gpui_component::IconName::Check)
+                                            .size(metrics.icon_small())
+                                            .text_color(theme.primary_foreground),
+                                    )
+                                }),
+                        )
                     })
                     .child(
                         crate::components::Avatar::new(chat.jid.clone(), &name, avatar_size)
@@ -979,6 +1034,7 @@ impl WhatsAppApp {
         *picker.choices.borrow_mut() = row_choices.into_iter().flatten().collect();
         let empty = rows.is_empty();
         let title = match picker.purpose {
+            Purpose::Forward { message_ids, .. } if message_ids.len() > 1 => "Forward messages to",
             Purpose::Forward { .. } => "Forward message to",
             Purpose::NewChat if picker.new_contact.is_some() => "New contact",
             Purpose::NewChat => "New chat",
@@ -1155,10 +1211,15 @@ impl WhatsAppApp {
                                         .p(metrics.space_xl())
                                         .text_size(metrics.text_secondary())
                                         .text_color(theme.muted_foreground)
-                                        .child("No chats match. To start one, type the number with its country code."),
+                                        .child(if forwarding {
+                                            "No chats match."
+                                        } else {
+                                            "No chats match. To start one, type the number with its country code."
+                                        }),
                                 )
                             }),
-                    )),
+                    ))
+                    .children(footer),
                 "forward-card",
             ))
             .focus_trap("forward-trap", focus)

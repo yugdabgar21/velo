@@ -64,7 +64,7 @@ pub use chats::{
     ChatFilter, ChatListCache, Survival, survives_archived_scan, survives_complete_load,
 };
 pub use media::RecordingState;
-pub(crate) use message_actions::can_delete_sent;
+pub(crate) use message_actions::{can_delete_sent, render_selection_bar};
 pub use messages::{BubbleIds, MessageListCache, TimelineItem, UnreadMark};
 pub use paging::nearing_end;
 
@@ -1304,7 +1304,7 @@ pub struct WhatsAppApp {
     /// A chat an accepted invite asked to open once its row is hydrated.
     pending_invite_chat: Option<String>,
     invite_generation: u64,
-    /// The forward picker, while one message waits for a destination.
+    /// Shared picker for forwarding, new chats and contact sharing.
     forward_picker: Option<forward::ForwardPicker>,
     pending_message_actions: HashSet<(String, String)>,
     #[cfg(test)]
@@ -5960,8 +5960,8 @@ impl Render for WhatsAppApp {
                 app.open_new_chat(window, cx);
             }))
             .on_action(
-                cx.listener(|app, forward: &forward::ForwardMessage, window, cx| {
-                    app.open_forward_picker(&forward.jid, &forward.id, window, cx);
+                cx.listener(|app, forward: &forward::ForwardMessage, _, cx| {
+                    app.begin_selection(&forward.jid, &forward.id, cx);
                 }),
             )
             .on_action(
@@ -6168,16 +6168,6 @@ impl Render for WhatsAppApp {
                 })
             });
 
-        let selection_bar =
-            (message_delete.is_none() && !self.message_selection.is_empty()).then(|| {
-                message_actions::render_selection_bar(
-                    cx.entity().clone(),
-                    self.message_selection.len(),
-                    cx,
-                )
-                .into_any_element()
-            });
-
         // Above the conversation and below the modals: the menu and its pill
         // are drawn at window level by `message_menu::render`.
         let show_message_menu = connected && !self.showing_settings(cx);
@@ -6274,17 +6264,6 @@ impl Render for WhatsAppApp {
         .children(paste_preview)
         .children(message_delete.map(|modal| {
             crate::motion::fade_in(div().absolute().inset_0().child(modal), "modal-in")
-        }))
-        .children(selection_bar.map(|bar| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top_0()
-                .flex()
-                .justify_center()
-                .p(cx.product().metrics.space_sm())
-                .child(bar)
         }))
         .children(message_menu)
         .children(call_overlay.map(|card| {

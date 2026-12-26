@@ -420,6 +420,7 @@ impl WhatsAppApp {
         if self.close_message_menu(window, cx)
             || self.close_reaction_picker(window, cx)
             || self.cancel_message_delete(cx)
+            || self.cancel_forward_picker(cx)
             || self.cancel_selection(cx)
             || self.close_message_info(cx)
             || self.close_command_palette(cx)
@@ -430,7 +431,6 @@ impl WhatsAppApp {
             || self.close_scheduled_list(cx)
             || self.cancel_chat_confirmation(cx)
             || self.cancel_invite_prompt(cx)
-            || self.cancel_forward_picker(cx)
         {
             return;
         }
