@@ -402,7 +402,11 @@ impl WhatsAppApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.forward_picker.as_mut().map(|picker| &mut picker.purpose) {
+        match self
+            .forward_picker
+            .as_mut()
+            .map(|picker| &mut picker.purpose)
+        {
             Some(Purpose::Forward { recipients, .. }) => {
                 if let Some(index) = recipients.iter().position(|jid| jid == &target) {
                     recipients.remove(index);
