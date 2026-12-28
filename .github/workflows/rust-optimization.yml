@@ -1,0 +1,801 @@
+name: Rust optimizer and call style comparison
+on:
+  push:
+    branches: [experiment/rust-optimization]
+
+permissions: {}
+
+jobs:
+  rust-host:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Install Blood 0.0.25 on the runner
+        run: |
+          $base = 'https://github.com/anomalyco/blood/releases/download/v0.0.25'
+          $zip = 'blood-0.0.25-windows-x86_64.zip'
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+            throw 'Unexpected archive checksum'
+          }
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1' -OutFile install.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          pwsh -NoProfile -File install.ps1 -ArchivePath $zip -ChecksumsPath SHA256SUMS.txt -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE) { throw 'Installation failed' }
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - name: Prepare original sources and Blood libraries
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          blood --version
+          # Original embedded sources from 94d5618
+          New-Item -ItemType Directory A/src | Out-Null
+          Push-Location A
+          @'
+          Package {
+              name: "probe"
+              src: "src"
+              caps: []
+              ffi: Ffi { symbols: ["probe_count"] }
+          }
+          '@ | Set-Content package.blood
+          @'
+          @export("probe_count")
+          pub fn count(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+                  let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+                  let last = 290u64 + chat
+                  let streak = 546u64 + chat
+                  let best = 802u64 + chat
+                  if bins[last] != day {
+                      if bins[last] + 1u32 == day {
+                          bins[streak] = bins[streak] + 1u32
+                      } else {
+                          bins[streak] = 1u32
+                      }
+                      bins[last] = day
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak]
+                      }
+                  }
+                  for j in 5u64..22u64 {
+                      let k = p + j
+                      if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                          let tail = data[k + 3u64].to_u64()
+                          if tail >= 128u64 && tail < 136u64 {
+                              let slot = 282u64 + tail - 128u64
+                              bins[slot] = bins[slot] + 1u32
+                          }
+                      }
+                  }
+              }
+              n
+          }
+          '@ | Set-Content src/probe.blood
+          @'
+          use std::hint::black_box;
+          use std::time::Instant;
+
+          #[link(name = "probe")]
+          unsafe extern "C" {
+              fn probe_count(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+          }
+
+          #[inline(never)]
+          fn rust_count(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+                  let day = row[3] as u32 + row[4] as u32 * 256;
+                  let (last, streak, best) = (290 + chat, 546 + chat, 802 + chat);
+                  if bins[last] != day {
+                      bins[streak] = if bins[last] + 1 == day { bins[streak] + 1 } else { 1 };
+                      bins[last] = day;
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak];
+                      }
+                  }
+                  for j in 5..22 {
+                      if row[j] == 240 && row[j + 1] == 159 && row[j + 2] == 152 {
+                          let tail = row[j + 3] as usize;
+                          if (128..136).contains(&tail) {
+                              bins[282 + tail - 128] += 1;
+                          }
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          fn main() {
+              const N: usize = 5_000_000;
+              const DAYS: usize = 5000;
+              let mut data = Vec::with_capacity(N * 25);
+              let mut expected = [0u32; 1058];
+              let mut active = vec![[false; 256]; DAYS];
+              let mut seed = 8675309u64;
+              let mut random = || {
+                  seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                  (seed >> 32) as usize
+              };
+              // Day-ordered records. Each 20-byte text contains zero to two emoji.
+              for i in 0..N {
+                  let day = i / (N / DAYS) + 1;
+                  let chat = random() % 256;
+                  let hour = random() % 24;
+                  let sent = random() % 2;
+                  data.extend_from_slice(&[chat as u8, hour as u8, sent as u8]);
+                  data.extend_from_slice(&(day as u16).to_le_bytes());
+                  expected[chat] += 1;
+                  expected[256 + hour] += 1;
+                  expected[280 + sent] += 1;
+                  active[day - 1][chat] = true;
+                  let mut text = *b"hello     there     ";
+                  for start in [6, 16] {
+                      if random() % 3 == 0 {
+                          let kind = random() % 8;
+                          let emoji = char::from_u32(0x1f600 + kind as u32).unwrap();
+                          emoji.encode_utf8(&mut text[start..start + 4]);
+                          expected[282 + kind] += 1;
+                      }
+                  }
+                  data.extend_from_slice(&text);
+              }
+              // Independent reference from a daily calendar, without scanning messages.
+              for chat in 0..256 {
+                  let mut run = 0u32;
+                  for (index, day) in active.iter().enumerate() {
+                      if day[chat] {
+                          run += 1;
+                          expected[290 + chat] = index as u32 + 1;
+                          expected[546 + chat] = run;
+                          expected[802 + chat] = expected[802 + chat].max(run);
+                      } else {
+                          run = 0;
+                      }
+                  }
+              }
+              drop(active);
+              let profile = std::env::args().nth(1).map(|s| s.parse::<usize>().unwrap());
+              let mut times = [Vec::new(), Vec::new()];
+              let trials = if profile.is_some() { 20 } else { 36 };
+              for trial in 0usize..trials {
+                  for engine in [trial % 2, 1 - trial % 2] {
+                      if profile.is_some_and(|selected| selected != engine) {
+                          continue;
+                      }
+                      let mut counts = [0u32; 1058];
+                      let input = black_box(data.as_slice());
+                      let bins = black_box(counts.as_mut_slice());
+                      let start = Instant::now();
+                      let rows = if engine == 0 {
+                          rust_count(input, bins)
+                      } else {
+                          // Blood slices are pointer/length pairs. Buffers are disjoint
+                          // and remain live for the entire synchronous call.
+                          unsafe {
+                              probe_count(input.as_ptr(), input.len(), bins.as_mut_ptr(), bins.len())
+                          }
+                      };
+                      let ms = start.elapsed().as_secs_f64() * 1000.0;
+                      assert_eq!(rows, N as u64);
+                      assert_eq!(counts, expected, "engine {engine}, trial {trial}");
+                      if profile.is_none() && trial >= 6 {
+                          times[engine].push(ms);
+                      }
+                  }
+              }
+              if profile.is_some() {
+                  return;
+              }
+              println!("## Five million synthetic messages on Windows x64");
+              println!("All 1058 values matched on every pass. 256 chats, 5000 days, 8 emoji types.");
+              println!("Emoji counted: {}. Longest streak: {} days.", expected[282..290].iter().sum::<u32>(), expected[802..].iter().max().unwrap());
+              println!("Counting only, including the Blood DLL call. Six warmups and 30 alternating trials per engine.\n");
+              println!("| Engine | Median ms | p90 ms | Million messages/s |");
+              println!("|---|---:|---:|---:|");
+              for (name, samples) in ["Rust", "Blood"].into_iter().zip(&mut times) {
+                  samples.sort_by(f64::total_cmp);
+                  let median = (samples[14] + samples[15]) / 2.0;
+                  println!("| {name} | {median:.4} | {:.4} | {:.2} |", samples[26], 5000.0 / median);
+                  eprintln!("{name} sorted milliseconds: {samples:?}");
+              }
+          }
+          '@ | Set-Content host.rs
+          blood build probe --release --cdylib --emit-header probe.h -o probe.dll --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Blood build failed' }
+          Pop-Location
+          # Original embedded sources from da65d54
+          New-Item -ItemType Directory B/src | Out-Null
+          Push-Location B
+          @'
+          Package {
+              name: "probe"
+              src: "src"
+              caps: []
+              ffi: Ffi { symbols: ["probe_packed", "probe_basic", "probe_chats", "probe_hours", "probe_directions", "probe_emoji", "probe_streaks", "probe_with_emoji", "probe_with_streaks", "probe_combined"] }
+          }
+          '@ | Set-Content package.blood
+          @'
+          @export("probe_packed")
+          pub fn calc_packed(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 3u64
+              for i in 0..n {
+                  let p = i * 3u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+              }
+              n
+          }
+          @export("probe_basic")
+          pub fn calc_basic(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+              }
+              n
+          }
+          @export("probe_chats")
+          pub fn calc_chats(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+              }
+              n
+          }
+          @export("probe_hours")
+          pub fn calc_hours(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  bins[hour] = bins[hour] + 1u32
+              }
+              n
+          }
+          @export("probe_directions")
+          pub fn calc_directions(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[direction] = bins[direction] + 1u32
+              }
+              n
+          }
+          @export("probe_emoji")
+          pub fn calc_emoji(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  for j in 5u64..22u64 {
+                      let k = p + j
+                      if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                          let tail = data[k + 3u64].to_u64()
+                          if tail >= 128u64 && tail < 136u64 {
+                              let slot = 282u64 + tail - 128u64
+                              bins[slot] = bins[slot] + 1u32
+                          }
+                      }
+                  }
+              }
+              n
+          }
+          @export("probe_streaks")
+          pub fn calc_streaks(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+                  let last = 290u64 + chat
+                  let streak = 546u64 + chat
+                  let best = 802u64 + chat
+                  if bins[last] != day {
+                      if bins[last] + 1u32 == day {
+                          bins[streak] = bins[streak] + 1u32
+                      } else {
+                          bins[streak] = 1u32
+                      }
+                      bins[last] = day
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak]
+                      }
+                  }
+              }
+              n
+          }
+          @export("probe_with_emoji")
+          pub fn calc_with_emoji(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+                  for j in 5u64..22u64 {
+                      let k = p + j
+                      if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                          let tail = data[k + 3u64].to_u64()
+                          if tail >= 128u64 && tail < 136u64 {
+                              let slot = 282u64 + tail - 128u64
+                              bins[slot] = bins[slot] + 1u32
+                          }
+                      }
+                  }
+              }
+              n
+          }
+          @export("probe_with_streaks")
+          pub fn calc_with_streaks(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+                  let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+                  let last = 290u64 + chat
+                  let streak = 546u64 + chat
+                  let best = 802u64 + chat
+                  if bins[last] != day {
+                      if bins[last] + 1u32 == day {
+                          bins[streak] = bins[streak] + 1u32
+                      } else {
+                          bins[streak] = 1u32
+                      }
+                      bins[last] = day
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak]
+                      }
+                  }
+              }
+              n
+          }
+          @export("probe_combined")
+          pub fn calc_combined(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+                  let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+                  let last = 290u64 + chat
+                  let streak = 546u64 + chat
+                  let best = 802u64 + chat
+                  if bins[last] != day {
+                      if bins[last] + 1u32 == day {
+                          bins[streak] = bins[streak] + 1u32
+                      } else {
+                          bins[streak] = 1u32
+                      }
+                      bins[last] = day
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak]
+                      }
+                  }
+                  for j in 5u64..22u64 {
+                      let k = p + j
+                      if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                          let tail = data[k + 3u64].to_u64()
+                          if tail >= 128u64 && tail < 136u64 {
+                              let slot = 282u64 + tail - 128u64
+                              bins[slot] = bins[slot] + 1u32
+                          }
+                      }
+                  }
+              }
+              n
+          }
+          '@ | Set-Content src/probe.blood
+          @'
+          use std::hint::black_box;
+          use std::time::Instant;
+
+          #[link(name = "probe")]
+          unsafe extern "C" {
+              fn probe_packed(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_basic(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_chats(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_hours(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_directions(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_emoji(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_streaks(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_with_emoji(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_with_streaks(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+              fn probe_combined(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+          }
+
+          #[inline(never)]
+          fn rust_packed(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(3) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+              }
+              (data.len() / 3) as u64
+          }
+
+          #[inline(never)]
+          fn rust_basic(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_chats(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_hours(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  bins[256 + row[1] as usize] += 1;
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_directions(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  bins[280 + row[2] as usize] += 1;
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_emoji(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  for j in 5..22 {
+                      if row[j] == 240 && row[j + 1] == 159 && row[j + 2] == 152 {
+                          let tail = row[j + 3] as usize;
+                          if (128..136).contains(&tail) {
+                              bins[282 + tail - 128] += 1;
+                          }
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_streaks(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  let day = row[3] as u32 + row[4] as u32 * 256;
+                  let (last, streak, best) = (290 + chat, 546 + chat, 802 + chat);
+                  if bins[last] != day {
+                      bins[streak] = if bins[last] + 1 == day { bins[streak] + 1 } else { 1 };
+                      bins[last] = day;
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak];
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_with_emoji(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+                  for j in 5..22 {
+                      if row[j] == 240 && row[j + 1] == 159 && row[j + 2] == 152 {
+                          let tail = row[j + 3] as usize;
+                          if (128..136).contains(&tail) {
+                              bins[282 + tail - 128] += 1;
+                          }
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_with_streaks(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+                  let day = row[3] as u32 + row[4] as u32 * 256;
+                  let (last, streak, best) = (290 + chat, 546 + chat, 802 + chat);
+                  if bins[last] != day {
+                      bins[streak] = if bins[last] + 1 == day { bins[streak] + 1 } else { 1 };
+                      bins[last] = day;
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak];
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          #[inline(never)]
+          fn rust_combined(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+                  let day = row[3] as u32 + row[4] as u32 * 256;
+                  let (last, streak, best) = (290 + chat, 546 + chat, 802 + chat);
+                  if bins[last] != day {
+                      bins[streak] = if bins[last] + 1 == day { bins[streak] + 1 } else { 1 };
+                      bins[last] = day;
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak];
+                      }
+                  }
+                  for j in 5..22 {
+                      if row[j] == 240 && row[j + 1] == 159 && row[j + 2] == 152 {
+                          let tail = row[j + 3] as usize;
+                          if (128..136).contains(&tail) {
+                              bins[282 + tail - 128] += 1;
+                          }
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          fn main() {
+              const N: usize = 5_000_000;
+              const DAYS: usize = 5000;
+              let mut data = Vec::with_capacity(N * 25);
+              let mut expected = [0u32; 1058];
+              let mut active = vec![[false; 256]; DAYS];
+              let mut seed = 8675309u64;
+              let mut random = || {
+                  seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                  (seed >> 32) as usize
+              };
+              // Day-ordered records. Each 20-byte text contains zero to two emoji.
+              for i in 0..N {
+                  let day = i / (N / DAYS) + 1;
+                  let chat = random() % 256;
+                  let hour = random() % 24;
+                  let sent = random() % 2;
+                  data.extend_from_slice(&[chat as u8, hour as u8, sent as u8]);
+                  data.extend_from_slice(&(day as u16).to_le_bytes());
+                  expected[chat] += 1;
+                  expected[256 + hour] += 1;
+                  expected[280 + sent] += 1;
+                  active[day - 1][chat] = true;
+                  let mut text = *b"hello     there     ";
+                  for start in [6, 16] {
+                      if random() % 3 == 0 {
+                          let kind = random() % 8;
+                          let emoji = char::from_u32(0x1f600 + kind as u32).unwrap();
+                          emoji.encode_utf8(&mut text[start..start + 4]);
+                          expected[282 + kind] += 1;
+                      }
+                  }
+                  data.extend_from_slice(&text);
+              }
+              // Independent reference from a daily calendar, without scanning messages.
+              for chat in 0..256 {
+                  let mut run = 0u32;
+                  for (index, day) in active.iter().enumerate() {
+                      if day[chat] {
+                          run += 1;
+                          expected[290 + chat] = index as u32 + 1;
+                          expected[546 + chat] = run;
+                          expected[802 + chat] = expected[802 + chat].max(run);
+                      } else {
+                          run = 0;
+                      }
+                  }
+              }
+              drop(active);
+              let packed: Vec<u8> = data.chunks_exact(25).flat_map(|row| row[..3].iter().copied()).collect();
+              type Host = fn(&[u8], &mut [u32]) -> u64;
+              type Dll = unsafe extern "C" fn(*const u8, usize, *mut u32, usize) -> u64;
+              let cases: &[(&str, Host, Dll, &[u8], usize, usize, bool)] = &[
+                  ("Basic counts (3-byte records)", rust_packed, probe_packed, &packed, 0, 282, false),
+                  ("Basic counts (25-byte records)", rust_basic, probe_basic, &data, 0, 282, false),
+                  ("Messages per chat", rust_chats, probe_chats, &data, 0, 256, false),
+                  ("Messages per hour", rust_hours, probe_hours, &data, 256, 280, false),
+                  ("Sent and received", rust_directions, probe_directions, &data, 280, 282, false),
+                  ("Emoji only", rust_emoji, probe_emoji, &data, 282, 290, false),
+                  ("Chat streaks only", rust_streaks, probe_streaks, &data, 290, 1058, false),
+                  ("Basic plus emoji", rust_with_emoji, probe_with_emoji, &data, 0, 290, false),
+                  ("Basic plus streaks", rust_with_streaks, probe_with_streaks, &data, 0, 1058, true),
+                  ("All calculations", rust_combined, probe_combined, &data, 0, 1058, false),
+              ];
+              println!("## Five million synthetic messages per pass");
+              println!("Median milliseconds over 30 paired trials after six warmups. Positive percentages favor Blood.");
+              println!("Each row is a separate scan. Times cannot be added. All output slots checked after each call.\n");
+              println!("| Calculation | Rust ms | Blood ms | Blood throughput gain | Blood wins / 30 |");
+              println!("|---|---:|---:|---:|---:|");
+              for &(label, host, dll, records, start_bin, end_bin, skip_emoji) in cases {
+                  let mut reference = [0u32; 1058];
+                  reference[start_bin..end_bin].copy_from_slice(&expected[start_bin..end_bin]);
+                  if skip_emoji {
+                      reference[282..290].fill(0);
+                  }
+                  let mut times = [Vec::new(), Vec::new()];
+                  for trial in 0usize..36 {
+                      for engine in [trial % 2, 1 - trial % 2] {
+                          let mut counts = [0u32; 1058];
+                          let input = black_box(records);
+                          let bins = black_box(counts.as_mut_slice());
+                          let start = Instant::now();
+                          let rows = if engine == 0 {
+                              host(input, bins)
+                          } else {
+                              // Blood slices are pointer/length pairs. Buffers are disjoint
+                              // and remain live for the entire synchronous call.
+                              unsafe {
+                                  dll(input.as_ptr(), input.len(), bins.as_mut_ptr(), bins.len())
+                              }
+                          };
+                          let ms = start.elapsed().as_secs_f64() * 1000.0;
+                          assert_eq!(rows, N as u64);
+                          assert_eq!(counts, reference, "{label} engine {engine}, trial {trial}");
+                          if trial >= 6 {
+                              times[engine].push(ms);
+                          }
+                      }
+                  }
+                  let [mut rust, mut blood] = times;
+                  let wins = rust.iter().zip(&blood).filter(|(r, b)| b < r).count();
+                  eprintln!("{label} Rust ms {rust:?} Blood ms {blood:?}");
+                  let median = |v: &mut [f64]| {
+                      v.sort_by(f64::total_cmp);
+                      (v[14] + v[15]) / 2.0
+                  };
+                  let r = median(&mut rust);
+                  let b = median(&mut blood);
+                  let gain = (r / b - 1.0) * 100.0;
+                  println!("| {label} | {r:.4} | {b:.4} | {gain:+.2}% | {wins} |");
+              }
+          }
+          '@ | Set-Content host.rs
+          blood build probe --release --cdylib --emit-header probe.h -o probe.dll --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Blood build failed' }
+          Pop-Location
+          rustc -vV
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+
+      - name: Compare Rust optimization levels and reverse the call styles
+        run: |
+          @'
+          import difflib
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from statistics import median
+
+          def run(args, cwd):
+              subprocess.run(args, cwd=cwd, check=True)
+
+          def instructions(asm, symbol):
+              # Compare compiler output without local label numbering or source locations.
+              lines = asm.splitlines()
+              start = next((i for i, line in enumerate(lines)
+                            if symbol in line and line.rstrip().endswith(":")), None)
+              if start is None:
+                  return []
+              result = []
+              for line in lines[start + 1:]:
+                  op = line.strip()
+                  if op.startswith((".seh_endproc", ".section", ".cfi_endproc")):
+                      break
+                  if not op or op.startswith((".", "#")) or op.endswith(":"):
+                      continue
+                  op = re.sub(r"\.LBB\d+_", ".LBB_", op)
+                  op = re.sub(r"__unnamed_\d+", "constant", op)
+                  result.append(op)
+              return result
+
+          report = [
+              "## Five million messages on one runner",
+              "A normally calls Rust directly. B normally selects a function from a table.",
+              "Swapped uses an indirect call in A and a direct combined call in B.",
+              "Each build runs twice in reverse order with 30 measured pairs per run.",
+              "Positive time differences mean B took longer. Blood is unchanged within each version.",
+              "",
+              "| Build | Rust A ms | Rust B ms | B time change | Blood A ms | Blood B ms |",
+              "|---|---:|---:|---:|---:|---:|",
+          ]
+          notes = []
+          for name, level in [("Original O3", 3), ("O2", 2), ("O1", 1), ("Swapped O3", 3)]:
+              code = {}
+              samples = {"A": [], "B": []}
+              for version in samples:
+                  folder = Path(version).resolve()
+                  src = (folder / "host.rs").read_text()
+                  if name.startswith("Swapped"):
+                      before, after = {
+                          "A": ("rust_count(input, bins)", "black_box(rust_count as fn(&[u8], &mut [u32]) -> u64)(input, bins)"),
+                          "B": ("host(input, bins)", 'if label == "All calculations" { rust_combined(input, bins) } else { host(input, bins) }'),
+                      }[version]
+                      assert src.count(before) == 1
+                      src = src.replace(before, after)
+                  (folder / "bench.rs").write_text(src)
+                  cmd = ["rustc", "--edition=2021", "--crate-name=host", "-C", f"opt-level={level}",
+                         "-C", "overflow-checks=yes", "bench.rs", "-L", "native=."]
+                  run(cmd + ["-o", "host.exe"], folder)
+                  run(cmd + ["--emit=asm", "-o", "host.s"], folder)
+                  symbol = "rust_count" if version == "A" else "rust_combined"
+                  code[version] = instructions((folder / "host.s").read_text(encoding="utf8"), symbol)
+              if all(code.values()):
+                  diff = list(difflib.unified_diff(code["A"], code["B"], "A", "B", n=2, lineterm=""))
+                  print(name, "assembly comparison", *diff[:180], sep="\n", flush=True)
+                  status = "differ" if diff else "match"
+                  notes.append(f"* {name} normalized instructions {status} (A {len(code['A'])}, B {len(code['B'])}).")
+              else:
+                  notes.append(f"* {name} could not isolate both functions in assembly.")
+              for version in "ABBA":
+                  folder = Path(version).resolve()
+                  print(name, version, flush=True)
+                  output = subprocess.check_output([str(folder / "host.exe")], cwd=folder, text=True)
+                  table = {cols[0].strip(): cols[1:] for line in output.splitlines()
+                           if line.startswith("| ") for cols in [line.strip("|").split("|")]}
+                  if version == "A":
+                      pair = [float(table[k][0]) for k in ("Rust", "Blood")]
+                  else:
+                      pair = list(map(float, table["All calculations"][:2]))
+                  samples[version].append(pair)
+                  print(name, version, pair, flush=True)
+              (a, ba), (b, bb) = [list(map(median, zip(*runs))) for runs in samples.values()]
+              report.append(f"| {name} | {a:.4f} | {b:.4f} | {(b/a-1)*100:+.2f}% | {ba:.4f} | {bb:.4f} |")
+              notes.append(f"* {name} Rust medians in ms, A {[x[0] for x in samples['A']]}, B {[x[0] for x in samples['B']]}.")
+          summary = "\n".join(report + ["", "### Compiler output and repeated timings"] + notes)
+          print(summary)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf8")
+          '@ | Set-Content compare.py
+          python compare.py
