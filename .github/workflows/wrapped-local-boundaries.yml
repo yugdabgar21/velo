@@ -50,4 +50,5 @@ jobs:
             echo "- $zone passed" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Check the Wrapped cards and seasonal dates
-        run: cargo test --locked -p velo-gui --all-features --bins app::wrapped::
+        run: |
+          cargo test --locked -p velo-gui --all-features --bins app::wrapped::
