@@ -1,0 +1,75 @@
+name: Blood DLL compatibility
+on:
+  push:
+    branches: [experiment/blood-windows-compat]
+
+permissions: {}
+
+jobs:
+  rust-host:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Install Blood 0.0.25 on the runner
+        run: |
+          $base = 'https://github.com/anomalyco/blood/releases/download/v0.0.25'
+          $zip = 'blood-0.0.25-windows-x86_64.zip'
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+            throw 'Unexpected archive checksum'
+          }
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1' -OutFile install.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          pwsh -NoProfile -File install.ps1 -ArchivePath $zip -ChecksumsPath SHA256SUMS.txt -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE) { throw 'Installation failed' }
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - name: Build a standalone Blood DLL
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          blood --version
+          New-Item -ItemType Directory src | Out-Null
+          @'
+          Package {
+              name: "probe"
+              src: "src"
+              caps: []
+              ffi: Ffi { symbols: ["probe_total"] }
+          }
+          '@ | Set-Content package.blood
+          @'
+          @export("probe_total")
+          pub fn total(sent: i32, received: i32) -> i32 { sent + received }
+          '@ | Set-Content src/probe.blood
+          blood build probe --cdylib --emit-header probe.h -o probe.dll --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'DLL build failed' }
+          Get-Item probe.dll, probe.lib
+          Get-Content probe.h
+
+      - name: Call the DLL from Rust and check the results
+        run: |
+          @'
+          #[link(name = "probe")]
+          unsafe extern "C" {
+              fn probe_total(sent: i32, received: i32) -> i32;
+          }
+
+          fn main() {
+              for (sent, received) in [(0, 0), (17, 25), (123456, 876544)] {
+                  // The Blood export accepts two signed 32-bit values by value.
+                  let total = unsafe { probe_total(sent, received) };
+                  assert_eq!(total, sent + received);
+                  println!("PASS {sent} + {received} = {total}");
+              }
+          }
+          '@ | Set-Content host.rs
+          rustc --version
+          rustc --edition=2021 host.rs -L native=. -o host.exe
+          if ($LASTEXITCODE) { throw 'Rust link failed' }
+          .\host.exe
