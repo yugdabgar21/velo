@@ -1,0 +1,53 @@
+name: Wrapped local date and community checks
+on:
+  push:
+    branches: [test/wrapped-local-boundaries]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b5f0e892c4e32337ae4e5b3561fe3c9b542edf1a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: protoc
+      # The same set upstream's `Check` job installs; gpui links against all of
+      # it on Linux.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype6-dev
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          # `Cargo.toml` carries the profiles, which change every dependency's
+          # fingerprint, and rust-cache's automatic key does not hash the root
+          # manifest. Same reason upstream's jobs name it.
+          key: mine-check-${{ hashFiles('Cargo.toml') }}
+          save-if: "false"
+      - name: Test the local reporting window and database filters
+        run: |
+          set -euo pipefail
+          for zone in Asia/Kolkata America/Los_Angeles UTC Pacific/Kiritimati; do
+            export TZ="$zone"
+            echo "Testing $zone"
+            date
+            cargo test --locked -p velo-core -p velo-chat-store --lib wrapped::tests:: -- --nocapture
+            echo "- $zone passed" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Check the Wrapped cards and seasonal dates
+        run: cargo test --locked -p velo-gui --all-features --bins app::wrapped::
