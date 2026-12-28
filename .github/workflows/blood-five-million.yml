@@ -1,0 +1,255 @@
+name: Rust vs Blood - five million messages with emoji and streaks
+on:
+  push:
+    branches: [experiment/blood-five-million]
+
+permissions: {}
+
+jobs:
+  rust-host:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Install Blood 0.0.25 on the runner
+        run: |
+          $base = 'https://github.com/anomalyco/blood/releases/download/v0.0.25'
+          $zip = 'blood-0.0.25-windows-x86_64.zip'
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+            throw 'Unexpected archive checksum'
+          }
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1' -OutFile install.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          pwsh -NoProfile -File install.ps1 -ArchivePath $zip -ChecksumsPath SHA256SUMS.txt -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE) { throw 'Installation failed' }
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - name: Build a standalone Blood DLL
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          blood --version
+          New-Item -ItemType Directory src | Out-Null
+          @'
+          Package {
+              name: "probe"
+              src: "src"
+              caps: []
+              ffi: Ffi { symbols: ["probe_count"] }
+          }
+          '@ | Set-Content package.blood
+          @'
+          @export("probe_count")
+          pub fn count(data: [u8], mut bins: [u32]) -> u64 {
+              let n = data.len() / 25u64
+              for i in 0..n {
+                  let p = i * 25u64
+                  let chat = data[p].to_u64()
+                  let hour = 256u64 + data[p + 1u64].to_u64()
+                  let direction = 280u64 + data[p + 2u64].to_u64()
+                  bins[chat] = bins[chat] + 1u32
+                  bins[hour] = bins[hour] + 1u32
+                  bins[direction] = bins[direction] + 1u32
+                  let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+                  let last = 290u64 + chat
+                  let streak = 546u64 + chat
+                  let best = 802u64 + chat
+                  if bins[last] != day {
+                      if bins[last] + 1u32 == day {
+                          bins[streak] = bins[streak] + 1u32
+                      } else {
+                          bins[streak] = 1u32
+                      }
+                      bins[last] = day
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak]
+                      }
+                  }
+                  for j in 5u64..22u64 {
+                      let k = p + j
+                      if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                          let tail = data[k + 3u64].to_u64()
+                          if tail >= 128u64 && tail < 136u64 {
+                              let slot = 282u64 + tail - 128u64
+                              bins[slot] = bins[slot] + 1u32
+                          }
+                      }
+                  }
+              }
+              n
+          }
+          '@ | Set-Content src/probe.blood
+          blood build probe --release --cdylib --emit-header probe.h -o probe.dll --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'DLL build failed' }
+          Get-Content probe.h
+
+      - name: Verify counts and streaks and time 30 paired trials
+        run: |
+          @'
+          use std::hint::black_box;
+          use std::time::Instant;
+
+          #[link(name = "probe")]
+          unsafe extern "C" {
+              fn probe_count(data: *const u8, len: usize, bins: *mut u32, size: usize) -> u64;
+          }
+
+          #[inline(never)]
+          fn rust_count(data: &[u8], bins: &mut [u32]) -> u64 {
+              for row in data.chunks_exact(25) {
+                  let chat = row[0] as usize;
+                  bins[chat] += 1;
+                  bins[256 + row[1] as usize] += 1;
+                  bins[280 + row[2] as usize] += 1;
+                  let day = row[3] as u32 + row[4] as u32 * 256;
+                  let (last, streak, best) = (290 + chat, 546 + chat, 802 + chat);
+                  if bins[last] != day {
+                      bins[streak] = if bins[last] + 1 == day { bins[streak] + 1 } else { 1 };
+                      bins[last] = day;
+                      if bins[streak] > bins[best] {
+                          bins[best] = bins[streak];
+                      }
+                  }
+                  for j in 5..22 {
+                      if row[j] == 240 && row[j + 1] == 159 && row[j + 2] == 152 {
+                          let tail = row[j + 3] as usize;
+                          if (128..136).contains(&tail) {
+                              bins[282 + tail - 128] += 1;
+                          }
+                      }
+                  }
+              }
+              (data.len() / 25) as u64
+          }
+
+          fn main() {
+              const N: usize = 5_000_000;
+              const DAYS: usize = 5000;
+              let mut data = Vec::with_capacity(N * 25);
+              let mut expected = [0u32; 1058];
+              let mut active = vec![[false; 256]; DAYS];
+              let mut seed = 8675309u64;
+              let mut random = || {
+                  seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                  (seed >> 32) as usize
+              };
+              // Day-ordered records. Each 20-byte text contains zero to two emoji.
+              for i in 0..N {
+                  let day = i / (N / DAYS) + 1;
+                  let chat = random() % 256;
+                  let hour = random() % 24;
+                  let sent = random() % 2;
+                  data.extend_from_slice(&[chat as u8, hour as u8, sent as u8]);
+                  data.extend_from_slice(&(day as u16).to_le_bytes());
+                  expected[chat] += 1;
+                  expected[256 + hour] += 1;
+                  expected[280 + sent] += 1;
+                  active[day - 1][chat] = true;
+                  let mut text = *b"hello     there     ";
+                  for start in [6, 16] {
+                      if random() % 3 == 0 {
+                          let kind = random() % 8;
+                          let emoji = char::from_u32(0x1f600 + kind as u32).unwrap();
+                          emoji.encode_utf8(&mut text[start..start + 4]);
+                          expected[282 + kind] += 1;
+                      }
+                  }
+                  data.extend_from_slice(&text);
+              }
+              // Independent reference from a daily calendar, without scanning messages.
+              for chat in 0..256 {
+                  let mut run = 0u32;
+                  for (index, day) in active.iter().enumerate() {
+                      if day[chat] {
+                          run += 1;
+                          expected[290 + chat] = index as u32 + 1;
+                          expected[546 + chat] = run;
+                          expected[802 + chat] = expected[802 + chat].max(run);
+                      } else {
+                          run = 0;
+                      }
+                  }
+              }
+              drop(active);
+              let profile = std::env::args().nth(1).map(|s| s.parse::<usize>().unwrap());
+              let mut times = [Vec::new(), Vec::new()];
+              let trials = if profile.is_some() { 20 } else { 36 };
+              for trial in 0usize..trials {
+                  for engine in [trial % 2, 1 - trial % 2] {
+                      if profile.is_some_and(|selected| selected != engine) {
+                          continue;
+                      }
+                      let mut counts = [0u32; 1058];
+                      let input = black_box(data.as_slice());
+                      let bins = black_box(counts.as_mut_slice());
+                      let start = Instant::now();
+                      let rows = if engine == 0 {
+                          rust_count(input, bins)
+                      } else {
+                          // Blood slices are pointer/length pairs. Buffers are disjoint
+                          // and remain live for the entire synchronous call.
+                          unsafe {
+                              probe_count(input.as_ptr(), input.len(), bins.as_mut_ptr(), bins.len())
+                          }
+                      };
+                      let ms = start.elapsed().as_secs_f64() * 1000.0;
+                      assert_eq!(rows, N as u64);
+                      assert_eq!(counts, expected, "engine {engine}, trial {trial}");
+                      if profile.is_none() && trial >= 6 {
+                          times[engine].push(ms);
+                      }
+                  }
+              }
+              if profile.is_some() {
+                  return;
+              }
+              println!("## Five million synthetic messages on Windows x64");
+              println!("All 1058 values matched on every pass. 256 chats, 5000 days, 8 emoji types.");
+              println!("Emoji counted: {}. Longest streak: {} days.", expected[282..290].iter().sum::<u32>(), expected[802..].iter().max().unwrap());
+              println!("Counting only, including the Blood DLL call. Six warmups and 30 alternating trials per engine.\n");
+              println!("| Engine | Median ms | p90 ms | Million messages/s |");
+              println!("|---|---:|---:|---:|");
+              for (name, samples) in ["Rust", "Blood"].into_iter().zip(&mut times) {
+                  samples.sort_by(f64::total_cmp);
+                  let median = (samples[14] + samples[15]) / 2.0;
+                  println!("| {name} | {median:.4} | {:.4} | {:.2} |", samples[26], 5000.0 / median);
+                  eprintln!("{name} sorted milliseconds: {samples:?}");
+              }
+          }
+          '@ | Set-Content host.rs
+          rustc --version
+          rustc --edition=2021 -O -C overflow-checks=yes host.rs -L native=. -o host.exe
+          if ($LASTEXITCODE) { throw 'Rust link failed' }
+          .\host.exe | Tee-Object -FilePath results.md
+          if ($LASTEXITCODE) { throw 'Benchmark failed' }
+          Get-Content results.md >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Measure whole-process CPU time and peak memory separately
+        run: |
+          $report = @(
+            ''
+            'Separate processes, 20 passes each. Includes startup, Rust host, loaded DLL, data generation and checks.'
+            ''
+            '| Engine | Total CPU seconds | Peak working set (MiB) |'
+            '|---|---:|---:|'
+          )
+          foreach ($id in 0, 1) {
+            $name = @('Rust', 'Blood')[$id]
+            $p = Start-Process -FilePath .\host.exe -ArgumentList "$id" -NoNewWindow -PassThru
+            $peak = 0L
+            while (!$p.WaitForExit(15)) {
+              $p.Refresh()
+              try { $peak = [Math]::Max($peak, $p.PeakWorkingSet64) }
+              catch { if (!$p.HasExited) { throw } }
+            }
+            if ($p.ExitCode -ne 0) { throw "$name profile failed" }
+            $cpu = $p.TotalProcessorTime.TotalSeconds
+            if (!$peak -or !$cpu) { throw "Missing process counters for $name" }
+            $report += '| {0} | {1:F3} | {2:F2} |' -f $name, $cpu, ($peak / 1MB)
+          }
+          $report | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
