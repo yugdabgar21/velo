@@ -1,0 +1,51 @@
+name: Compare Velo 1.8.0 with upstream 64ec835
+on:
+  push:
+    branches: [benchmark/1.8.0-vs-main]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'yugdabgar21/velo'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Ruchin-Audichya/velo
+          ref: cad99a8ef0230156e5130bd4be649317a5717346
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Ruchin-Audichya/velo
+          ref: 64ec835e36fb4c6ab6ea039d572e1d8c015f50ae
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.0"
+      - name: Install protoc and record runner
+        run: |
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip -OutFile protoc.zip
+          Expand-Archive protoc.zip protoc
+          Add-Content $env:GITHUB_PATH "$pwd/protoc/bin"
+          New-Item -Type Directory results
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors > results/runner.txt
+          rustc -Vv >> results/runner.txt
+          git -C baseline rev-parse HEAD >> results/runner.txt
+          git -C candidate rev-parse HEAD >> results/runner.txt
+      - run: python .github/compare180.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: velo-180-vs-64ec835
+          path: results/
+          retention-days: 90
