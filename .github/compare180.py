@@ -124,7 +124,18 @@ for rev in revs:
     if os.name == "nt":
         build(rev, "velo-daemon", "--lib")
         build(rev, "velo-chat-store", "--test", "history_sync")
-    subprocess.run(["cargo", "clean"], cwd=rev, check=True)
+    # The debug DirectX renderer opens the generated HLSL from its original
+    # OUT_DIR at window creation. Keep those files across disk cleanup.
+    shaders = {p: p.read_bytes() for p in Path(rev, "target").rglob("*.hlsl")}
+    if os.name == "nt" and not any(p.name == "rounded_clip_shaders.hlsl" for p in shaders):
+        raise RuntimeError(f"{rev}: missing generated DirectX shader before cleanup")
+    if rev == "baseline":
+        subprocess.run(["cargo", "clean"], cwd=rev, check=True)
+        for path, content in shaders.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            if path.read_bytes() != content:
+                raise RuntimeError(f"Failed to restore {path}")
 
 tasks = [replay, database] if os.name == "nt" else []
 for task in tasks + [lambda: windows("group"), lambda: windows("photos")]:
