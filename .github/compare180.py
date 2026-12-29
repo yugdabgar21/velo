@@ -5,6 +5,9 @@ import re
 import shutil
 import statistics
 import subprocess
+import tempfile
+import time
+import psutil
 from collections import defaultdict
 from pathlib import Path
 
@@ -42,18 +45,48 @@ def pairs(count):
             yield i, rev
 
 
+def measure(rev, mode, i, file):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home, file.with_suffix(".log").open("wb") as log:
+        env = dict(os.environ, LOCALAPPDATA=home, APPDATA=home, HOME=home,
+                   XDG_DATA_HOME=home, XDG_CONFIG_HOME=home, RUST_BACKTRACE="1",
+                   VELO_VISUAL_REVIEW="synthetic", VELO_REVIEW_PASSIVE="1",
+                   VELO_REVIEW_CHAT="group", VELO_REVIEW_WIDTH="1140")
+        if mode == "photos":
+            env["VELO_REVIEW_PHOTOS"] = "1"
+        cmd = [str(Path(rev, "velo-gui.exe").resolve()), "--ignored", "--exact",
+               "app::desktop_review::synthetic_desktop", "--nocapture"]
+        start = time.monotonic()
+        child = subprocess.Popen(cmd, cwd=rev, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            with file.open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["Sample", "ElapsedMs", "PrivateBytes", "WorkingSet", "CpuMs"])
+                for number in range(1, 13):
+                    time.sleep(1)
+                    if child.poll() is not None:
+                        raise RuntimeError(f"{rev} {mode} trial {i} exited {child.returncode}. See {file.stem}.log")
+                    process = psutil.Process(child.pid)
+                    mem = process.memory_info()
+                    private = mem.private if os.name == "nt" else process.memory_full_info().uss
+                    cpu = process.cpu_times()
+                    writer.writerow([number, (time.monotonic()-start)*1000, private,
+                                     mem.rss, (cpu.user + cpu.system)*1000])
+        finally:
+            child.kill()
+            child.wait()
+
+
 def windows(mode):
     for i, rev in pairs(4):
         file = out / f"{rev}-{mode}-{i}.csv"
-        cmd = f"./{rev}/docs/measure-window.ps1 -Fixture ./{rev}/velo-gui.exe -Mode {mode} | Export-Csv {file}"
-        subprocess.run(["pwsh", "-NoProfile", "-Command", "$ErrorActionPreference='Stop'; " + cmd],
-                       check=True, timeout=60)
+        measure(rev, mode, i, file)
         with file.open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         if len(rows) != 12:
             raise ValueError("Incomplete window measurements")
-        for key in ["PrivateBytes", "WorkingSet", "PeakWorkingSet"]:
-            values[f"{mode} {key} MiB"][rev].append(int(rows[-1][key]) / 1048576)
+        for key in ["PrivateBytes", "WorkingSet"]:
+            label = key if os.name == "nt" else {"PrivateBytes": "USS", "WorkingSet": "RSS"}[key]
+            values[f"{mode} {label} MiB"][rev].append(int(rows[-1][key]) / 1048576)
         cpu = [float(r["CpuMs"]) for r in rows]
         values[f"{mode} CPU ms through sample 12"][rev].append(cpu[-1])
         values[f"{mode} CPU ms samples 5 to 12"][rev].append(cpu[-1] - cpu[4])
@@ -88,11 +121,13 @@ def replay():
 for rev in revs:
     print("Building", rev, flush=True)
     build(rev, "velo-gui", "--bin", "velo")
-    build(rev, "velo-daemon", "--lib")
-    build(rev, "velo-chat-store", "--test", "history_sync")
+    if os.name == "nt":
+        build(rev, "velo-daemon", "--lib")
+        build(rev, "velo-chat-store", "--test", "history_sync")
     subprocess.run(["cargo", "clean"], cwd=rev, check=True)
 
-for task in [replay, database, lambda: windows("group"), lambda: windows("photos")]:
+tasks = [replay, database] if os.name == "nt" else []
+for task in tasks + [lambda: windows("group"), lambda: windows("photos")]:
     try:
         task()
     except Exception as error:
@@ -100,8 +135,9 @@ for task in [replay, database, lambda: windows("group"), lambda: windows("photos
         print(error, flush=True)
 
 (out / "samples.json").write_text(json.dumps(values, indent=2))
-report = ["Windows synthetic debug tests. Positive deltas mean higher values.",
-          "Database timings exclude one warm-up per revision. Frame allocation logs are in the artifact.",
+platform = "Windows" if os.name == "nt" else "Linux Xvfb"
+report = [f"{platform} synthetic debug tests. Positive deltas mean higher values.",
+          "Compare only within this runner. Database timings exclude warm-up where applicable.",
           "", "| Metric | n each | 1.8.0 median | 64ec835 median | Delta |",
           "|---|---:|---:|---:|---:|"]
 for metric, samples in values.items():
