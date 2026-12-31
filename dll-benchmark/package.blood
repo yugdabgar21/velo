@@ -1,0 +1,6 @@
+Package {
+    name: "probe"
+    src: "src"
+    caps: []
+    ffi: Ffi { symbols: ["probe_packed", "probe_basic", "probe_chats", "probe_hours", "probe_directions", "probe_emoji", "probe_streaks", "probe_with_emoji", "probe_with_streaks", "probe_combined"] }
+}

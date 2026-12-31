@@ -1,0 +1,192 @@
+@export("probe_packed")
+pub fn calc_packed(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 3u64
+    for i in 0..n {
+        let p = i * 3u64
+        let chat = data[p].to_u64()
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[chat] = bins[chat] + 1u32
+        bins[hour] = bins[hour] + 1u32
+        bins[direction] = bins[direction] + 1u32
+    }
+    n
+}
+@export("probe_basic")
+pub fn calc_basic(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[chat] = bins[chat] + 1u32
+        bins[hour] = bins[hour] + 1u32
+        bins[direction] = bins[direction] + 1u32
+    }
+    n
+}
+@export("probe_chats")
+pub fn calc_chats(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        bins[chat] = bins[chat] + 1u32
+    }
+    n
+}
+@export("probe_hours")
+pub fn calc_hours(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        bins[hour] = bins[hour] + 1u32
+    }
+    n
+}
+@export("probe_directions")
+pub fn calc_directions(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[direction] = bins[direction] + 1u32
+    }
+    n
+}
+@export("probe_emoji")
+pub fn calc_emoji(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        for j in 5u64..22u64 {
+            let k = p + j
+            if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                let tail = data[k + 3u64].to_u64()
+                if tail >= 128u64 && tail < 136u64 {
+                    let slot = 282u64 + tail - 128u64
+                    bins[slot] = bins[slot] + 1u32
+                }
+            }
+        }
+    }
+    n
+}
+@export("probe_streaks")
+pub fn calc_streaks(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+        let last = 290u64 + chat
+        let streak = 546u64 + chat
+        let best = 802u64 + chat
+        if bins[last] != day {
+            if bins[last] + 1u32 == day {
+                bins[streak] = bins[streak] + 1u32
+            } else {
+                bins[streak] = 1u32
+            }
+            bins[last] = day
+            if bins[streak] > bins[best] {
+                bins[best] = bins[streak]
+            }
+        }
+    }
+    n
+}
+@export("probe_with_emoji")
+pub fn calc_with_emoji(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[chat] = bins[chat] + 1u32
+        bins[hour] = bins[hour] + 1u32
+        bins[direction] = bins[direction] + 1u32
+        for j in 5u64..22u64 {
+            let k = p + j
+            if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                let tail = data[k + 3u64].to_u64()
+                if tail >= 128u64 && tail < 136u64 {
+                    let slot = 282u64 + tail - 128u64
+                    bins[slot] = bins[slot] + 1u32
+                }
+            }
+        }
+    }
+    n
+}
+@export("probe_with_streaks")
+pub fn calc_with_streaks(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[chat] = bins[chat] + 1u32
+        bins[hour] = bins[hour] + 1u32
+        bins[direction] = bins[direction] + 1u32
+        let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+        let last = 290u64 + chat
+        let streak = 546u64 + chat
+        let best = 802u64 + chat
+        if bins[last] != day {
+            if bins[last] + 1u32 == day {
+                bins[streak] = bins[streak] + 1u32
+            } else {
+                bins[streak] = 1u32
+            }
+            bins[last] = day
+            if bins[streak] > bins[best] {
+                bins[best] = bins[streak]
+            }
+        }
+    }
+    n
+}
+@export("probe_combined")
+pub fn calc_combined(data: [u8], mut bins: [u32]) -> u64 {
+    let n = data.len() / 25u64
+    for i in 0..n {
+        let p = i * 25u64
+        let chat = data[p].to_u64()
+        let hour = 256u64 + data[p + 1u64].to_u64()
+        let direction = 280u64 + data[p + 2u64].to_u64()
+        bins[chat] = bins[chat] + 1u32
+        bins[hour] = bins[hour] + 1u32
+        bins[direction] = bins[direction] + 1u32
+        let day = data[p + 3u64].to_u32() + data[p + 4u64].to_u32() * 256u32
+        let last = 290u64 + chat
+        let streak = 546u64 + chat
+        let best = 802u64 + chat
+        if bins[last] != day {
+            if bins[last] + 1u32 == day {
+                bins[streak] = bins[streak] + 1u32
+            } else {
+                bins[streak] = 1u32
+            }
+            bins[last] = day
+            if bins[streak] > bins[best] {
+                bins[best] = bins[streak]
+            }
+        }
+        for j in 5u64..22u64 {
+            let k = p + j
+            if data[k] == 240u8 && data[k + 1u64] == 159u8 && data[k + 2u64] == 152u8 {
+                let tail = data[k + 3u64].to_u64()
+                if tail >= 128u64 && tail < 136u64 {
+                    let slot = 282u64 + tail - 128u64
+                    bins[slot] = bins[slot] + 1u32
+                }
+            }
+        }
+    }
+    n
+}

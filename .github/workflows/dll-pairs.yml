@@ -1,0 +1,122 @@
+name: Rust DLL vs Blood DLL paired benchmarks
+on:
+  push:
+    branches: [experiment/rust-blood-dll-pairs]
+permissions:
+  contents: read
+jobs:
+  pairs:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner_id: [1, 2, 3, 4, 5]
+    env:
+      SLOT: ${{ matrix.runner_id }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            dll-benchmark
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.90.0"
+      - name: Install Blood 0.0.25 on the runner
+        run: |
+          $base = 'https://github.com/anomalyco/blood/releases/download/v0.0.25'
+          $zip = 'blood-0.0.25-windows-x86_64.zip'
+          Invoke-WebRequest -MaximumRetryCount 2 -RetryIntervalSec 5 "$base/$zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+            throw 'Unexpected archive checksum'
+          }
+          Invoke-WebRequest -MaximumRetryCount 2 -RetryIntervalSec 5 "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          Invoke-WebRequest -MaximumRetryCount 2 -RetryIntervalSec 5 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1' -OutFile install.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          pwsh -NoProfile -File install.ps1 -ArchivePath $zip -ChecksumsPath SHA256SUMS.txt -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE) { throw 'Installation failed' }
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - name: Build both DLLs and the shared harness
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          blood --version
+          Set-Location dll-benchmark
+          blood build probe --release --cdylib --emit-header probe.h -o probe.dll --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Blood compilation failed' }
+          rustc --edition=2021 --crate-type=cdylib -O -C overflow-checks=yes rustbench.rs -o rustbench.dll
+          if ($LASTEXITCODE) { throw 'Rust compilation failed' }
+          rustc --edition=2021 -O -C overflow-checks=yes host.rs -o host.exe
+          if ($LASTEXITCODE) { throw 'Host compilation failed' }
+          New-Item -ItemType Directory ../results | Out-Null
+          $meta = "../results/machine-$env:SLOT.txt"
+          "Job $env:SLOT, $env:RUNNER_NAME, $env:ImageVersion, $env:GITHUB_SHA" > $meta
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors >> $meta
+          rustc -vV >> $meta
+          blood --version >> $meta
+          Get-FileHash probe.dll,rustbench.dll,host.exe | Format-List >> $meta
+          Copy-Item probe.h "../results/probe-$env:SLOT.h"
+
+      - name: Run 300 paired trials and collect process counters
+        working-directory: dll-benchmark
+        run: |
+          .\host.exe $env:SLOT > "../results/pairs-$env:SLOT.csv"
+          if ($LASTEXITCODE) { throw 'Paired accuracy check failed' }
+          $order = if ([int]$env:SLOT % 2) { 0,1 } else { 1,0 }
+          $profiles = foreach ($id in $order) {
+            $name = @("rust","blood")[$id]
+            $p = Start-Process -FilePath .\host.exe -ArgumentList @($env:SLOT, "$id") -NoNewWindow -PassThru
+            $peak = 0L
+            while (!$p.WaitForExit(10)) {
+              $p.Refresh()
+              try { $peak = [Math]::Max($peak, $p.PeakWorkingSet64) }
+              catch { if (!$p.HasExited) { throw } }
+            }
+            if ($p.ExitCode -ne 0 -or !$peak) { throw "$name profile failed" }
+            [pscustomobject]@{
+              runner = $env:SLOT
+              engine = $name
+              cpu_seconds = $p.TotalProcessorTime.TotalSeconds
+              peak_bytes = $peak
+              passes = 30
+            }
+          }
+          $profiles | Export-Csv -NoTypeInformation "../results/resources-$env:SLOT.csv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: paired-job-${{ matrix.runner_id }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
+
+  summary:
+    runs-on: ubuntu-latest
+    needs: pairs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            dll-benchmark
+            .github/workflows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: paired-job-*
+          path: results
+          merge-multiple: true
+      - name: Verify 1500 pairs and calculate paired bootstrap intervals
+        run: |
+          cp -r dll-benchmark results/source
+          cp .github/workflows/dll-pairs.yml results/source/
+          python3 results/source/summary.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rust-blood-dll-results
+          path: results/
+          if-no-files-found: error
